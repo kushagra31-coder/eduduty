@@ -28,6 +28,7 @@ import json
 import os
 import re
 import datetime
+from typing import Optional
 import httpx
 from dotenv import load_dotenv
 
@@ -282,7 +283,7 @@ def _validate_read_sql(sql: str) -> str:
     # Reject semicolon chaining
     stripped = raw.rstrip(";").strip()
     if ";" in stripped:
-        raise ValueError("Multiple statements or semicolon-chaining are forbidden.")
+        raise ValueError("Multi-statement SQL queries or semicolon-chaining are forbidden.")
 
     # Reject PRAGMA or ATTACH
     upper_raw = raw.upper()
@@ -354,7 +355,7 @@ def execute_write_op(
         if not reason:
             raise ValueError("Reason is required for override_eligibility.")
 
-        student = db.query(models.Student).filter(models.Student.roll_number.ilike(f"%{roll}%")).first()
+        student = db.query(models.Student).filter(models.Student.roll_number == str(roll).strip()).first()
         if not student:
             raise ValueError(f"Student with roll number {roll} not found.")
         exam = db.query(models.MstExam).filter(models.MstExam.label == label).first()
@@ -391,7 +392,7 @@ def execute_write_op(
         if status not in allowed_statuses:
             raise ValueError(f"Invalid status '{status}'. Must be one of {allowed_statuses}")
 
-        student = db.query(models.Student).filter(models.Student.roll_number.ilike(f"%{roll}%")).first()
+        student = db.query(models.Student).filter(models.Student.roll_number == str(roll).strip()).first()
         if not student:
             raise ValueError(f"Student {roll} not found.")
         exam = db.query(models.MstExam).filter(models.MstExam.label == label).first()
@@ -456,7 +457,7 @@ def execute_write_op(
         avail_list = crud.check_faculty_availability(db, day or "MON", start, end)
         fac_avail = next((a for a in avail_list if a.faculty_id == faculty.id), None)
         if fac_avail and fac_avail.status in ("Blocked", "Exempt"):
-            raise ValueError(f"Faculty '{faculty.name}' cannot be assigned: {fac_avail.status} ({fac_avail.reason})")
+            raise ValueError(f"Faculty '{faculty.name}' cannot be assigned due to conflict: {fac_avail.status} ({fac_avail.reason})")
 
         existing_duty = db.query(models.InvigilationDuty).filter(
             models.InvigilationDuty.mst_exam_id == exam.id,
@@ -497,7 +498,7 @@ def execute_write_op(
 
 # ── Main AI query handler ──────────────────────────────────────────────────────
 
-async def handle_ai_message(message: str, db: Session) -> dict:
+async def handle_ai_message(message: str, db: Session, read_db: Optional[Session] = None) -> dict:
     """
     Route a user message to read, write, or PDF path.
     Returns a dict:
@@ -513,9 +514,13 @@ async def handle_ai_message(message: str, db: Session) -> dict:
         stop_words = {
             "pdf", "download", "print", "report", "card", "student", "roll", "for",
             "the", "get", "give", "show", "view", "link", "exam", "room", "mst",
-            "what", "which", "where", "please", "can", "you", "generate"
+            "what", "which", "where", "how", "why", "when", "who", "are", "please",
+            "can", "you", "generate", "need", "want"
         }
-        candidates = [t for t in roll_tokens if t.lower() not in stop_words]
+        candidates = [
+            t for t in roll_tokens
+            if t.lower() not in stop_words and any(ch.isdigit() for ch in t)
+        ]
 
         matched_student = None
         for cand in candidates:
@@ -567,7 +572,7 @@ async def handle_ai_message(message: str, db: Session) -> dict:
                     )
                 }
 
-        # 3. If roll candidate was provided but not found in DB
+        # 3. If roll candidate was provided (or explicit roll/seating requested)
         if candidates or "roll" in msg_lower:
             cand_str = candidates[0] if candidates else "specified"
             return {
@@ -581,20 +586,7 @@ async def handle_ai_message(message: str, db: Session) -> dict:
                     f"Please check the roll number and try again."
                 )
             }
-
-        # 4. Generic PDF request without specific student or room
-        return {
-            "type": "answer",
-            "content": (
-                f"### 📄 PDF Document Export\n\n"
-                f"EduDuty can generate two types of PDF documents:\n\n"
-                f"1. **Student Attendance & Eligibility Report**:\n"
-                f"   - *'PDF for roll 241001'* or *'PDF for 0827CI241001'*\n"
-                f"2. **Room Seating Chart**:\n"
-                f"   - *'Seating PDF for MST-1 in Room 335'*\n\n"
-                f"Configured classrooms: **335, 336, 346, 347, 348, 349**."
-            )
-        }
+        # Generic PDF question without a roll number or room falls through to Q&A path
 
     # ── Missing Class Attendance Guard ────────────────────────────────────────
     classes_with_students = [
@@ -653,12 +645,25 @@ async def handle_ai_message(message: str, db: Session) -> dict:
             return {"type": "error", "content": f"Could not parse write intent: {e}"}
 
     # ── Read / Q&A path ───────────────────────────────────────────────────────
+    # Always obtain an isolated read-only session before running any read query (never fall back to write db).
+    owns_reader = False
+    reader_session = read_db
+    if reader_session is None:
+        try:
+            import database as _db_mod
+            reader_session = _db_mod.AIReaderSessionLocal()
+            owns_reader = True
+        except Exception:
+            return {"type": "error", "content": "AI read-only database connection is unavailable."}
+
     try:
         sql_raw = await _llm_chat(READ_SYSTEM_PROMPT, message)
-        sql     = _validate_read_sql(sql_raw)
+        sql = _validate_read_sql(sql_raw)
 
-        with get_readonly_connection() as ro_conn:
-            rows = ro_conn.execute(text(sql)).fetchall()
+        try:
+            rows = reader_session.execute(text(sql)).fetchall()
+        except Exception:
+            return {"type": "error", "content": "AI read query rejected or failed on read-only connection."}
 
         dict_rows = [dict(r._mapping) for r in rows]
 
@@ -675,9 +680,14 @@ async def handle_ai_message(message: str, db: Session) -> dict:
         )
         return {"type": "answer", "content": formatted}
 
+    except ValueError as e:
+        return {"type": "error", "content": f"Query rejected: {e}"}
     except Exception:
-        # LLM unreachable or failed — answer using intelligent local SQL engine
-        return _heuristic_answer(message, db)
+        # LLM unreachable — answer using local read-only query engine (never primary write session)
+        return _heuristic_answer(message, reader_session)
+    finally:
+        if owns_reader and reader_session is not None:
+            reader_session.close()
 
 
 def _fallback_write_intent(message: str, db: Session) -> dict | None:
@@ -754,7 +764,8 @@ def _heuristic_answer(message: str, db: Session) -> dict:
     elif any(w in msg for w in ["mst 1", "mst-1", "mst1", "first mst"]):
         target_exam = "MST-1"
 
-    with get_readonly_connection() as conn:
+    conn = db
+    if True:
         classes_with_data = [
             r[0] for r in conn.execute(
                 text("SELECT DISTINCT c.name FROM students s JOIN classes c ON c.id = s.class_id WHERE s.active = 1")

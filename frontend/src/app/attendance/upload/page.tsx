@@ -8,6 +8,8 @@ import { Badge } from "@/components/ui/badge"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { UploadCloud, CheckCircle, AlertTriangle, Trash2, Database, RefreshCw, Tag } from "lucide-react"
 import { useToast } from "@/components/ui/use-toast"
+import { apiFetch, getApiErrorMessage } from "@/lib/api"
+import { useAuth } from "@/lib/auth/context"
 
 interface ClassItem {
   id: number
@@ -54,26 +56,28 @@ export default function AttendanceUpload() {
   const [deletingBatch, setDeletingBatch] = useState<string | null>(null)
 
   const { toast } = useToast()
+  const { session, loading: authLoading } = useAuth()
 
-  useEffect(() => {
-    fetch('/api/classes')
-      .then(res => res.ok ? res.json() : [])
-      .then((data: ClassItem[]) => setClasses(data))
-      .catch(() => {})
-    loadBatches()
-  }, [])
-
-  const loadBatches = async () => {
+  const loadBatches = useCallback(async () => {
     setBatchesLoading(true)
     try {
-      const res = await fetch('/api/import-batches')
+      const res = await apiFetch('/import-batches')
       if (res.ok) {
         const data = await res.json()
         setBatches(data)
       }
     } catch {}
     finally { setBatchesLoading(false) }
-  }
+  }, [])
+
+  useEffect(() => {
+    if (authLoading || !session) return
+    apiFetch('/classes')
+      .then(res => res.ok ? res.json() : [])
+      .then((data: ClassItem[]) => setClasses(data))
+      .catch(() => {})
+    loadBatches()
+  }, [authLoading, session, loadBatches])
 
   const preselectClassFromFilename = useCallback((fileName: string, classList: ClassItem[]) => {
     const cleanFileName = fileName.toUpperCase().replace(/[_\-\s.]+/g, '')
@@ -137,13 +141,13 @@ export default function AttendanceUpload() {
     }
 
     try {
-      const res = await fetch('/api/upload-attendance', { method: 'POST', body: formData })
-      const data = await res.json().catch(() => null)
+      const res = await apiFetch('/upload-attendance', { method: 'POST', body: formData })
 
       if (!res.ok) {
-        toast({ title: "Upload Failed", description: data?.detail ?? `Server returned status ${res.status}`, variant: "destructive" })
+        toast({ title: "Upload Failed", description: await getApiErrorMessage(res, `Server returned status ${res.status}`), variant: "destructive" })
         return
       }
+      const data = await res.json().catch(() => null)
 
       setUploadResult(data)
       const skipped = (data.sheets ?? []).filter((s: { status: string }) => s.status !== 'imported')
@@ -159,7 +163,7 @@ export default function AttendanceUpload() {
       toast({
         title: "Upload Failed",
         description: e instanceof TypeError
-          ? "Could not reach the backend. Is the FastAPI server running on port 8000?"
+          ? "Could not reach the backend API server."
           : (e instanceof Error ? e.message : "There was an error communicating with the server."),
         variant: "destructive"
       })
@@ -172,12 +176,12 @@ export default function AttendanceUpload() {
     if (!confirm(`Delete all attendance records for batch "${label}"? This will recompute eligibility.`)) return
     setDeletingBatch(label)
     try {
-      const res = await fetch(`/api/import-batches/${encodeURIComponent(label)}`, { method: 'DELETE' })
-      const data = await res.json().catch(() => null)
+      const res = await apiFetch(`/import-batches/${encodeURIComponent(label)}`, { method: 'DELETE' })
       if (!res.ok) {
-        toast({ title: "Delete Failed", description: data?.detail ?? "Could not delete batch.", variant: "destructive" })
+        toast({ title: "Delete Failed", description: await getApiErrorMessage(res, "Could not delete batch."), variant: "destructive" })
         return
       }
+      const data = await res.json().catch(() => null)
       toast({ title: `Batch "${label}" deleted`, description: `${data.deleted} records removed. Eligibility recomputed for ${data.affected_students} students.` })
       loadBatches()
     } catch {
@@ -193,8 +197,7 @@ export default function AttendanceUpload() {
     if (!confirm("Reset database to clean fresh state? This will wipe legacy/dummy student data and keep clean CI-1, CI-2, CY (Cyber Security) classes ready for your upload.")) return
     setResetting(true)
     try {
-      const res = await fetch('/api/data/reset', { method: 'POST' })
-      const data = await res.json().catch(() => null)
+      const res = await apiFetch('/data/reset', { method: 'POST' })
       if (res.ok) {
         toast({
           title: "Clean Slate Initialized",
@@ -203,11 +206,12 @@ export default function AttendanceUpload() {
         setUploadResult(null)
         setFile(null)
         loadBatches()
-        fetch('/api/classes')
+        apiFetch('/classes')
           .then(r => r.ok ? r.json() : [])
           .then(setClasses)
+          .catch(() => {})
       } else {
-        toast({ title: "Reset Failed", description: data?.detail ?? "Could not reset data.", variant: "destructive" })
+        toast({ title: "Reset Failed", description: await getApiErrorMessage(res, "Could not reset data."), variant: "destructive" })
       }
     } catch {
       toast({ title: "Reset Failed", description: "Network error.", variant: "destructive" })

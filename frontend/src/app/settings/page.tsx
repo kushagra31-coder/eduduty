@@ -14,6 +14,8 @@ import {
   Settings, Database, Server, RefreshCw, CheckCircle, XCircle,
   Users, ShieldOff, Pencil, Plus,
 } from 'lucide-react'
+import { apiFetch, apiFetchJson } from '@/lib/api'
+import { useAuth } from '@/lib/auth/context'
 
 type AIProvider = { name: string; configured: boolean; hint?: string }
 type HealthData = { ready: boolean; providers: AIProvider[] }
@@ -31,20 +33,10 @@ type FacultyRow = {
 
 type ClassRow = { id: number; name: string; branch: string; year: number; section: string | null }
 
-const API = '/api'
-
-async function apiFetch(path: string, init?: RequestInit) {
-  const res = await fetch(`${API}${path}`, init)
-  if (!res.ok) {
-    const e = await res.json().catch(() => ({})) as { detail?: string }
-    throw new Error(e.detail ?? `HTTP ${res.status}`)
-  }
-  return res.json()
-}
-
 // Faculty management tab
 function FacultyTab() {
   const { toast } = useToast()
+  const { session, loading: authLoading } = useAuth()
   const [faculty, setFaculty] = useState<FacultyRow[]>([])
   const [editing, setEditing] = useState<FacultyRow | null>(null)
   const [adding, setAdding] = useState(false)
@@ -52,9 +44,12 @@ function FacultyTab() {
   const [busy, setBusy] = useState(false)
 
   const load = () =>
-    apiFetch('/faculty').then(setFaculty).catch(() => {})
+    apiFetchJson<FacultyRow[]>('/faculty').then(setFaculty).catch(() => {})
 
-  useEffect(() => { load() }, [])
+  useEffect(() => {
+    if (authLoading || !session) return
+    load()
+  }, [authLoading, session])
 
   function openEdit(f: FacultyRow) {
     setEditing(f)
@@ -73,17 +68,15 @@ function FacultyTab() {
     setBusy(true)
     try {
       if (adding) {
-        await apiFetch('/faculty', {
+        await apiFetchJson('/faculty', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(draft),
         })
         toast({ title: 'Faculty added' })
         setAdding(false)
       } else if (editing) {
-        await apiFetch(`/faculty/${editing.id}`, {
+        await apiFetchJson(`/faculty/${editing.id}`, {
           method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(draft),
         })
         toast({ title: 'Saved' })
@@ -105,9 +98,8 @@ function FacultyTab() {
       return
     }
     try {
-      await apiFetch(`/faculty/${f.id}`, {
+      await apiFetchJson(`/faculty/${f.id}`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ exempt_from_duty: newExempt }),
       })
       load()
@@ -259,15 +251,19 @@ function FacultyTab() {
 // Classes tab
 function ClassesTab() {
   const { toast } = useToast()
+  const { session, loading: authLoading } = useAuth()
   const [classes, setClasses] = useState<ClassRow[]>([])
   const [adding, setAdding] = useState(false)
   const [draft, setDraft] = useState({ name: '', branch: '', year: '2', section: '' })
   const [busy, setBusy] = useState(false)
 
   const load = () =>
-    apiFetch('/classes').then(setClasses).catch(() => {})
+    apiFetchJson<ClassRow[]>('/classes').then(setClasses).catch(() => {})
 
-  useEffect(() => { load() }, [])
+  useEffect(() => {
+    if (authLoading || !session) return
+    load()
+  }, [authLoading, session])
 
   async function add() {
     if (!draft.name.trim() || !draft.branch.trim()) {
@@ -275,9 +271,8 @@ function ClassesTab() {
     }
     setBusy(true)
     try {
-      await apiFetch('/classes', {
+      await apiFetchJson('/classes', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: draft.name.trim(),
           branch: draft.branch.trim(),
@@ -366,19 +361,21 @@ function ClassesTab() {
 
 // System status tab
 function SystemTab() {
+  const { session, loading: authLoading } = useAuth()
   const [health, setHealth] = useState<HealthData | null>(null)
   const [info, setInfo] = useState<SystemInfo | null>(null)
   const [refreshing, setRefreshing] = useState(false)
 
   const loadAll = async () => {
+    if (authLoading || !session) return
     setRefreshing(true)
     try {
       const [healthRes, classesRes, facultyRes, roomsRes, examsRes] = await Promise.all([
-        fetch('/api/ai/health').then(r => r.ok ? r.json() : null),
-        fetch('/api/classes').then(r => r.ok ? r.json() : []),
-        fetch('/api/faculty').then(r => r.ok ? r.json() : []),
-        fetch('/api/rooms').then(r => r.ok ? r.json() : []),
-        fetch('/api/mst/exams').then(r => r.ok ? r.json() : []),
+        apiFetch('/ai/health').then(r => r.ok ? r.json() : null),
+        apiFetch('/classes').then(r => r.ok ? r.json() : []),
+        apiFetch('/faculty').then(r => r.ok ? r.json() : []),
+        apiFetch('/rooms').then(r => r.ok ? r.json() : []),
+        apiFetch('/mst/exams').then(r => r.ok ? r.json() : []),
       ])
       setHealth(healthRes)
       setInfo({ classes: classesRes.length, faculty: facultyRes.length, rooms: roomsRes.length, exams: examsRes.length })
@@ -387,7 +384,11 @@ function SystemTab() {
     }
   }
 
-  useEffect(() => { loadAll() }, [])
+  useEffect(() => {
+    if (authLoading || !session) return
+    loadAll()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authLoading, session])
 
   return (
     <div className="space-y-6">
@@ -397,7 +398,7 @@ function SystemTab() {
             <CardTitle className="flex items-center gap-2 text-base">
               <Server className="h-4 w-4" /> Backend Connection
             </CardTitle>
-            <CardDescription>FastAPI server on localhost:8000</CardDescription>
+            <CardDescription>FastAPI backend service</CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
             {info ? (
@@ -414,7 +415,7 @@ function SystemTab() {
               </div>
             ) : (
               <div className="flex items-center gap-2 text-sm text-red-600 dark:text-red-400">
-                <XCircle className="h-4 w-4" /> Cannot reach backend — is uvicorn running?
+                <XCircle className="h-4 w-4" /> Cannot reach backend API — verify server status
               </div>
             )}
             <Button variant="outline" size="sm" onClick={loadAll} disabled={refreshing}>
@@ -429,7 +430,7 @@ function SystemTab() {
             <CardTitle className="flex items-center gap-2 text-base">
               <Database className="h-4 w-4" /> AI Providers
             </CardTitle>
-            <CardDescription>Configure keys in backend/.env to enable AI</CardDescription>
+            <CardDescription>Configure API keys in backend environment to enable AI</CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
             {health ? (

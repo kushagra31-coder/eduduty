@@ -503,7 +503,7 @@ def test_13_migration_009_upgrade_downgrade_reupgrade(pg_admin_url):
 
     with eng.connect() as conn:
         rev = conn.execute(text("SELECT version_num FROM alembic_version;")).scalar()
-        assert rev in ("009_harden_rls_ownership", "010_retire_insecure_dev_key")
+        assert rev in ("009_harden_rls_ownership", "010_retire_insecure_dev_key", "011_supabase_prod_hardening")
 
         # Owner is eduduty_rls_owner
         owner = conn.execute(text("SELECT pg_get_userbyid(proowner) FROM pg_proc WHERE proname = 'can_current_user_access_class';")).scalar()

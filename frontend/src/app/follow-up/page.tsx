@@ -1,8 +1,6 @@
 'use client'
 
 import { useState, useEffect, useCallback } from 'react'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -24,10 +22,12 @@ import {
 } from "@/components/ui/select"
 import { useToast } from "@/components/ui/use-toast"
 import {
-  Users, AlertTriangle, CheckCircle2, Clock, Sparkles,
-  RefreshCw, FileSpreadsheet, FileText, ChevronRight,
+  Users, AlertTriangle, CheckCircle2, Clock,
+  RefreshCw, FileSpreadsheet, FileText,
   Filter, AlertCircle
 } from "lucide-react"
+import { apiFetch, getApiErrorMessage, openAuthenticatedFile } from "@/lib/api"
+import { useAuth } from "@/lib/auth/context"
 
 type FollowUpRecord = {
   id: number
@@ -126,8 +126,10 @@ export default function FollowUpPage() {
   const [newStatus, setNewStatus] = useState("excused")
   const [reason, setReason] = useState("")
   const { toast } = useToast()
+  const { session, loading: authLoading } = useAuth()
 
   const fetchData = useCallback(async () => {
+    if (authLoading || !session) return
     const p = new URLSearchParams()
     if (classFilter !== "all") p.set("class_id", classFilter)
     if (finalFilter !== "all") p.set("final_status", finalFilter)
@@ -136,8 +138,8 @@ export default function FollowUpPage() {
     setIsLoading(true)
     try {
       const [recRes, statRes] = await Promise.all([
-        fetch(`/api/follow-up${q ? `?${q}` : ""}`),
-        fetch(`/api/follow-up/stats${classFilter !== "all" ? `?class_id=${classFilter}` : ""}`),
+        apiFetch(`/follow-up${q ? `?${q}` : ""}`),
+        apiFetch(`/follow-up/stats${classFilter !== "all" ? `?class_id=${classFilter}` : ""}`),
       ])
       if (recRes.ok) setRecords(await recRes.json())
       if (statRes.ok) setStats(await statRes.json())
@@ -146,11 +148,12 @@ export default function FollowUpPage() {
     } finally {
       setIsLoading(false)
     }
-  }, [classFilter, finalFilter, search])
+  }, [authLoading, session, classFilter, finalFilter, search])
 
   useEffect(() => {
-    fetch("/api/classes").then((r) => r.ok ? r.json() : []).then(setClasses).catch(() => {})
-  }, [])
+    if (authLoading || !session) return
+    apiFetch("/classes").then((r) => r.ok ? r.json() : []).then(setClasses).catch(() => {})
+  }, [authLoading, session])
 
   useEffect(() => {
     const t = setTimeout(fetchData, search ? 400 : 0)
@@ -160,9 +163,8 @@ export default function FollowUpPage() {
   const recalculate = async () => {
     setRecalcBusy(true)
     try {
-      const res = await fetch("/api/follow-up/recalculate", {
+      const res = await apiFetch("/follow-up/recalculate", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ class_id: classFilter !== "all" ? Number(classFilter) : null }),
       })
       if (!res.ok) throw new Error("recalc failed")
@@ -199,14 +201,12 @@ export default function FollowUpPage() {
       return
     }
     try {
-      const res = await fetch(`/api/follow-up/${selected.id}/override`, {
+      const res = await apiFetch(`/follow-up/${selected.id}/override`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ final_status: newStatus, reason: reason.trim() }),
       })
       if (!res.ok) {
-        const err = await res.json().catch(() => ({}))
-        throw new Error(err.detail || "override failed")
+        throw new Error(await getApiErrorMessage(res, "override failed"))
       }
       toast({ title: "Override saved and audited" })
       setDialogOpen(false)
@@ -223,12 +223,11 @@ export default function FollowUpPage() {
       return
     }
     try {
-      const res = await fetch(`/api/follow-up/${selected.id}/restore`, {
+      const res = await apiFetch(`/follow-up/${selected.id}/restore`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ reason: reason.trim() }),
       })
-      if (!res.ok) throw new Error("restore failed")
+      if (!res.ok) throw new Error(await getApiErrorMessage(res, "restore failed"))
       toast({ title: "Restored to calculated status" })
       setDialogOpen(false)
       fetchData()
@@ -237,9 +236,14 @@ export default function FollowUpPage() {
     }
   }
 
-  const exportUrl = (pdf: boolean) => {
+  const handleExport = async (pdf: boolean) => {
     const q = classFilter !== "all" ? `?class_id=${classFilter}` : ""
-    return pdf ? `/api/follow-up/export-pdf${q}` : `/api/follow-up/export${q}`
+    const endpoint = pdf ? `/follow-up/export-pdf${q}` : `/follow-up/export${q}`
+    try {
+      await openAuthenticatedFile(endpoint, pdf ? undefined : "vt_compulsory_list.xlsx")
+    } catch (e) {
+      toast({ title: "Export failed", description: e instanceof Error ? e.message : "Could not export file", variant: "destructive" })
+    }
   }
 
   const byFinal = stats?.by_final_status ?? {}
@@ -272,11 +276,11 @@ export default function FollowUpPage() {
             <RefreshCw className={`w-3.5 h-3.5 ${recalcBusy ? "animate-spin" : ""}`} />
             {recalcBusy ? "Recalculating…" : "Recalculate"}
           </Button>
-          <Button variant="outline" size="sm" onClick={() => window.open(exportUrl(false), "_blank")} className="gap-1.5">
+          <Button variant="outline" size="sm" onClick={() => handleExport(false)} className="gap-1.5">
             <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
             Export Excel
           </Button>
-          <Button variant="outline" size="sm" onClick={() => window.open(exportUrl(true), "_blank")} className="gap-1.5">
+          <Button variant="outline" size="sm" onClick={() => handleExport(true)} className="gap-1.5">
             <FileText className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
             Export PDF
           </Button>

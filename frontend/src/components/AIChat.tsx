@@ -16,6 +16,7 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { Send, Bot, User, Loader2, FileText, AlertTriangle, ExternalLink } from 'lucide-react'
 import { useToast } from '@/components/ui/use-toast'
+import { apiFetch, getApiErrorMessage, openAuthenticatedFile } from '@/lib/api'
 
 type MessageRole = 'user' | 'assistant' | 'error'
 
@@ -72,7 +73,18 @@ function WriteProposalCard({ opJson, onConfirm, onDismiss }: {
 }
 
 function PDFLinkCard({ link, message }: { link: string; message: string }) {
-  const fullUrl = `/api${link}`
+  const { toast } = useToast()
+  const handleOpen = async () => {
+    try {
+      await openAuthenticatedFile(link)
+    } catch (e) {
+      toast({
+        title: 'Could not open PDF',
+        description: e instanceof Error ? e.message : 'Download failed',
+        variant: 'destructive',
+      })
+    }
+  }
   return (
     <div className="rounded-xl border border-foreground/30 bg-muted/30 p-4 space-y-2 max-w-sm">
       <div className="flex items-center gap-2">
@@ -80,12 +92,10 @@ function PDFLinkCard({ link, message }: { link: string; message: string }) {
         <span className="font-semibold text-sm text-foreground">PDF Ready</span>
       </div>
       <p className="text-xs text-muted-foreground">{message}</p>
-      <a href={fullUrl} target="_blank" rel="noreferrer">
-        <Button size="sm" variant="outline" className="gap-2 mt-1">
-          <ExternalLink className="h-3 w-3" />
-          Open PDF
-        </Button>
-      </a>
+      <Button size="sm" variant="outline" className="gap-2 mt-1" onClick={handleOpen}>
+        <ExternalLink className="h-3 w-3" />
+        Open PDF
+      </Button>
     </div>
   )
 }
@@ -134,23 +144,22 @@ export function AIChat({ selectedPrompt, onPromptConsumed }: {
     setLoading(true)
 
     try {
-      const res = await fetch('/api/ai/query', {
+      const res = await apiFetch('/ai/query', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: text }),
       })
-      const data = await res.json().catch(() => null)
 
       if (!res.ok) {
-        // HTTP error from the backend — surface its detail, don't pretend it's a network failure.
+        const errMsg = await getApiErrorMessage(res, 'the AI backend returned an error.')
         setMessages(prev => [...prev, {
           id: (Date.now() + 1).toString(),
           role: 'error',
           type: 'error',
-          content: `Request failed (HTTP ${res.status}): ${data?.detail ?? 'the AI backend returned an error.'}`,
+          content: `Request failed (HTTP ${res.status}): ${errMsg}`,
         }])
         return
       }
+      const data = await res.json().catch(() => null)
 
       if (data.type === 'write_proposal') {
         const msgId = (Date.now() + 1).toString()
@@ -194,7 +203,7 @@ export function AIChat({ selectedPrompt, onPromptConsumed }: {
         id: (Date.now() + 1).toString(),
         role: 'error',
         content: e instanceof TypeError
-          ? 'Could not reach the backend. Is the FastAPI server running on port 8000?'
+          ? 'Could not reach the backend API server.'
           : `Request failed: ${e instanceof Error ? e.message : String(e)}`,
       }])
     } finally {
@@ -212,15 +221,14 @@ export function AIChat({ selectedPrompt, onPromptConsumed }: {
     setConfirmDialogOpen(false)
     setLoading(true)
     try {
-      const res = await fetch('/api/ai/confirm-write', {
+      const res = await apiFetch('/ai/confirm-write', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ op_json: pendingOp.opJson }),
       })
-      const data = await res.json().catch(() => null)
       if (!res.ok) {
-        throw new Error(data?.detail ?? `Server returned status ${res.status}`)
+        throw new Error(await getApiErrorMessage(res, `Server returned status ${res.status}`))
       }
+      const data = await res.json().catch(() => null)
       if (data.success) {
         toast({ title: 'Change applied', description: `${data.changed?.changed ?? 'Operation'} completed successfully.` })
         setMessages(prev => [...prev, {

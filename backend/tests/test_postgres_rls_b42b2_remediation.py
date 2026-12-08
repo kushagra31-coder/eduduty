@@ -534,7 +534,7 @@ def test_19_migration_upgrade_downgrade_reupgrade_repeatable(pg_admin_url):
 
     with eng.connect() as conn:
         rev = conn.execute(text("SELECT version_num FROM alembic_version;")).scalar()
-        assert rev in ("008_trusted_identity_context", "009_harden_rls_ownership", "010_retire_insecure_dev_key")
+        assert rev in ("008_trusted_identity_context", "009_harden_rls_ownership", "010_retire_insecure_dev_key", "011_supabase_prod_hardening")
         schema_exists = conn.execute(text("SELECT 1 FROM information_schema.schemata WHERE schema_name = 'auth_internal';")).scalar()
         assert schema_exists == 1
 

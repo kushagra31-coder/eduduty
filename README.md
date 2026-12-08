@@ -181,7 +181,10 @@ python -m pytest tests/ -v -k "not postgres"
 *Note: Requires Docker container `eduduty_pg_b4_test` running on port 5433.*
 ```powershell
 cd backend
-python -m pytest tests/test_postgres_rls_*.py -v
+$pgPass = (docker exec eduduty_pg_b4_test printenv POSTGRES_PASSWORD)
+$env:EDUDUTY_REQUIRE_POSTGRES_TESTS = "1"
+$env:POSTGRES_TEST_DATABASE_URL = "postgresql+pg8000://postgres:${pgPass}@127.0.0.1:5433/eduduty_test_db"
+python -m pytest tests/test_postgres_rls_b42b.py tests/test_postgres_rls_b42b2_remediation.py tests/test_postgres_rls_b42b4_ownership.py tests/test_postgres_rls_b42b5_lifecycle.py tests/test_postgres_connection_b412.py tests/test_alembic_b42a_ai_reader.py -v
 ```
 
 ### Frontend Lint & Build

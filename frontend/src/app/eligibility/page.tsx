@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useCallback, useState, useEffect } from 'react'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Badge } from "@/components/ui/badge"
@@ -19,6 +19,8 @@ import {
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { useToast } from "@/components/ui/use-toast"
+import { apiFetch, getApiErrorMessage } from "@/lib/api"
+import { useAuth } from "@/lib/auth/context"
 
 type Exam = { id: number; label: string; exam_date?: string | null }
 
@@ -36,8 +38,9 @@ type EligibilityRecord = {
 }
 
 export default function EligibilityPage() {
+  const { session, loading: authLoading } = useAuth()
   const [exams, setExams] = useState<Exam[]>([])
-  const [examId, setExamId] = useState<number>(1)
+  const [examId, setExamId] = useState<number | null>(null)
   const [records, setRecords] = useState<EligibilityRecord[]>([])
   const [isLoading, setIsLoading] = useState(true)
   const [overrideModalOpen, setOverrideModalOpen] = useState(false)
@@ -45,21 +48,37 @@ export default function EligibilityPage() {
   const [overrideReason, setOverrideReason] = useState("")
   const { toast } = useToast()
 
-  // Load exams on mount
+  // Load exams on mount once authenticated
   useEffect(() => {
-    fetch('/api/mst/exams')
+    if (authLoading || !session) {
+      return
+    }
+    apiFetch('/mst/exams')
       .then(r => r.ok ? r.json() : [])
       .then((data: Exam[]) => {
         setExams(data)
-        if (data.length > 0) setExamId(data[data.length - 1].id) // pick the latest
+        if (data.length > 0) {
+          setExamId(data[data.length - 1].id) // pick the latest
+        } else {
+          setIsLoading(false)
+        }
       })
-      .catch(() => {})
-  }, [])
+      .catch(() => {
+        setIsLoading(false)
+      })
+  }, [authLoading, session])
 
-  const fetchRecords = async () => {
+  const fetchRecords = useCallback(async () => {
+    if (authLoading || !session || examId === null) {
+      if (!authLoading) {
+        setRecords([])
+        setIsLoading(false)
+      }
+      return
+    }
     setIsLoading(true)
     try {
-      const res = await fetch(`/api/eligibility/${examId}`)
+      const res = await apiFetch(`/eligibility/${examId}`)
       if (res.ok) {
         const data = await res.json()
         setRecords(data)
@@ -69,12 +88,11 @@ export default function EligibilityPage() {
     } finally {
       setIsLoading(false)
     }
-  }
+  }, [authLoading, session, examId])
 
   useEffect(() => {
     fetchRecords()
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [examId])
+  }, [fetchRecords])
 
   const handleOverrideClick = (record: EligibilityRecord) => {
     setSelectedRecord(record)
@@ -83,7 +101,7 @@ export default function EligibilityPage() {
   }
 
   const submitOverride = async (explicitOverride: boolean) => {
-    if (!selectedRecord) return
+    if (!selectedRecord || !session) return
     const reason = overrideReason.trim()
     if (!reason) {
       toast({
@@ -95,9 +113,8 @@ export default function EligibilityPage() {
     }
 
     try {
-      const res = await fetch(`/api/eligibility/override/${selectedRecord.id}`, {
+      const res = await apiFetch(`/eligibility/override/${selectedRecord.id}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           override: explicitOverride,
           reason
@@ -109,8 +126,8 @@ export default function EligibilityPage() {
         setOverrideModalOpen(false)
         fetchRecords()
       } else {
-        const err = await res.json().catch(() => ({}))
-        throw new Error(err.detail || "Failed to update override")
+        const msg = await getApiErrorMessage(res, "Failed to update override")
+        throw new Error(msg)
       }
     } catch (err: unknown) {
       toast({
@@ -142,7 +159,7 @@ export default function EligibilityPage() {
         </div>
         <div className="flex items-center gap-2">
           {exams.length > 0 && (
-            <Select value={examId ? String(examId) : ""} onValueChange={v => { if (v) setExamId(Number(v)) }}>
+            <Select value={examId !== null ? String(examId) : ""} onValueChange={v => { if (v) setExamId(Number(v)) }}>
               <SelectTrigger className="min-w-[220px] sm:w-[260px] h-9 text-xs font-medium shadow-sm">
                 <SelectValue placeholder="Select exam">
                   {selectedExam ? selectedExam.label : "Select exam"}
@@ -198,8 +215,8 @@ export default function EligibilityPage() {
                       <TableCell className="text-right text-muted-foreground font-mono tabular-nums">{record.lowest_subject_pct}%</TableCell>
                       <TableCell>{getStatusBadge(record.status, record.override)}</TableCell>
                       <TableCell className="text-right">
-                        <Button 
-                          variant="ghost" 
+                        <Button
+                          variant="ghost"
                           size="sm"
                           onClick={() => handleOverrideClick(record)}
                         >
@@ -228,11 +245,11 @@ export default function EligibilityPage() {
           <div className="space-y-4 py-4">
             <div className="space-y-2">
               <Label htmlFor="reason">Reason for override</Label>
-              <Input 
-                id="reason" 
-                value={overrideReason} 
-                onChange={(e) => setOverrideReason(e.target.value)} 
-                placeholder="e.g. Medical leave approved by HOD" 
+              <Input
+                id="reason"
+                value={overrideReason}
+                onChange={(e) => setOverrideReason(e.target.value)}
+                placeholder="e.g. Medical leave approved by HOD"
               />
               <p className="text-xs text-muted-foreground">
                 This reason will be logged in the audit trail.

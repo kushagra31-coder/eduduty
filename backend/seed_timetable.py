@@ -15,10 +15,11 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from database import SessionLocal, engine  # noqa: E402
+from database import SessionLocal, engine, is_production_env  # noqa: E402
 import models  # noqa: E402
 
-models.Base.metadata.create_all(bind=engine)
+if not is_production_env():
+    models.Base.metadata.create_all(bind=engine)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -123,6 +124,10 @@ def to_min(t: str) -> int:
 
 
 def main():
+    if is_production_env():
+        raise RuntimeError(
+            "REFUSING TO SEED TIMETABLE: Development timetable seeding is disabled in production."
+        )
     seed = json.load(open(os.path.join(HERE, "timetable_seed.json")))
     entries = json.load(open(os.path.join(HERE, "timetable_entries.json")))
     periods = seed["periods"]

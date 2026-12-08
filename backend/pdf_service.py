@@ -294,6 +294,57 @@ def build_follow_up_pdf(rows) -> bytes:
     return bytes(pdf.output())
 
 
+# ── Direct fpdf2 Invigilation Duties Roster PDF ──────────────────────────────
+def build_duties_pdf(mst_exam_id: int, db: Session) -> bytes:
+    exam = db.query(models.MstExam).filter_by(id=mst_exam_id).first()
+    if not exam:
+        raise ValueError(f"Exam {mst_exam_id} not found")
+
+    duties = db.query(models.InvigilationDuty).filter_by(mst_exam_id=mst_exam_id).all()
+    rooms = {r.id: r for r in db.query(models.Room).all()}
+    faculty = {f.id: f for f in db.query(models.Faculty).all()}
+
+    duties_sorted = sorted(
+        duties,
+        key=lambda d: rooms[d.room_id].room_number if d.room_id in rooms else str(d.room_id),
+    )
+
+    subtitle = f"Invigilation Duty Roster — {exam.label}"
+    if exam.exam_date:
+        subtitle += f" ({exam.exam_date})"
+    if exam.time_slot:
+        subtitle += f" · {exam.time_slot}"
+
+    pdf = AcademicPDF(
+        title_text="INSTITUTE OF ENGINEERING & TECHNOLOGY - CSIT",
+        subtitle_text=subtitle,
+        orientation='P',
+    )
+    pdf.add_page()
+
+    pdf.set_font('Helvetica', 'B', 9)
+    pdf.set_text_color(30, 41, 59)
+
+    col_widths = (15, 35, 70, 35, 35)
+    with pdf.table(col_widths=col_widths, text_align="LEFT", line_height=7) as table:
+        hdr = table.row()
+        for c in ["#", "Room", "Invigilator Name", "Code", "Status"]:
+            hdr.cell(c)
+
+        pdf.set_font('Helvetica', '', 9)
+        for i, d in enumerate(duties_sorted, start=1):
+            rm = rooms.get(d.room_id)
+            fac = faculty.get(d.faculty_id) if d.faculty_id else None
+            r = table.row()
+            r.cell(str(i))
+            r.cell(_safe_str(rm.room_number if rm else d.room_id))
+            r.cell(_safe_str(fac.name if fac else "Unassigned"))
+            r.cell(_safe_str(fac.abbreviation if fac else "-"))
+            r.cell(_safe_str(d.status))
+
+    return bytes(pdf.output())
+
+
 # ── Universal render_pdf adapter ──────────────────────────────────────────────
 def render_pdf(html: str) -> bytes:
     """

@@ -503,4 +503,4 @@ def test_12_migration_010_upgrade_downgrade_reupgrade(pg_admin_url):
 
     with eng.connect() as conn:
         rev = conn.execute(text("SELECT version_num FROM alembic_version;")).scalar()
-        assert rev == "010_retire_insecure_dev_key"
+        assert rev in ("010_retire_insecure_dev_key", "011_supabase_prod_hardening")

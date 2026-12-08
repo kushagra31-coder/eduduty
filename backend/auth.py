@@ -15,9 +15,17 @@ from database import get_db
 ENV = os.getenv("ENV", "local").strip().lower()
 AUTH_DISABLED = os.getenv("AUTH_DISABLED", "false").strip().lower() in ("true", "1", "yes")
 
+def _is_prod_runtime() -> bool:
+    app_env = os.getenv("APP_ENV", os.getenv("ENVIRONMENT", "")).strip().lower()
+    env = os.getenv("ENV", "").strip().lower()
+    return app_env in ("production", "prod") or env in ("production", "prod")
+
+
 def validate_auth_startup():
-    """Verify that AUTH_DISABLED is only ever used in ENV=local."""
+    """Verify that AUTH_DISABLED is only ever used in non-production local mode."""
     curr_env = os.getenv("ENV", "local").strip().lower()
+    if _is_prod_runtime():
+        curr_env = "production"
     auth_off = os.getenv("AUTH_DISABLED", "true" if curr_env == "local" else "false").strip().lower() in ("true", "1", "yes")
     if auth_off and curr_env != "local":
         raise RuntimeError(
@@ -110,10 +118,12 @@ def get_current_user(
     Otherwise, raises 401 if missing/invalid.
     """
     curr_env = os.getenv("ENV", "local").strip().lower()
+    if _is_prod_runtime():
+        curr_env = "production"
     auth_off = os.getenv("AUTH_DISABLED", "true" if curr_env == "local" else "false").strip().lower() in ("true", "1", "yes")
 
     if not credentials or not credentials.credentials:
-        if auth_off and curr_env == "local":
+        if auth_off and curr_env == "local" and not _is_prod_runtime():
             dev_user = db.query(models.User).filter_by(email="dev@eduduty.local").first()
             if not dev_user:
                 dev_user = models.User(name="Dev Coordinator", role="coordinator", email="dev@eduduty.local")

@@ -81,7 +81,7 @@ def test_migration_006_upgrade_and_downgrade(pg_admin_url):
 
     with eng.connect() as conn:
         rev = conn.execute(text("SELECT version_num FROM alembic_version;")).scalar()
-        assert rev in ("006_secure_ai_views", "007_implement_faculty_rls", "008_trusted_identity_context", "009_harden_rls_ownership", "010_retire_insecure_dev_key")
+        assert rev in ("006_secure_ai_views", "007_implement_faculty_rls", "008_trusted_identity_context", "009_harden_rls_ownership", "010_retire_insecure_dev_key", "011_supabase_prod_hardening")
 
         # Verify security_invoker is restored
         relopt = conn.execute(text("SELECT reloptions FROM pg_class WHERE relname = 'ai_duty_roster';")).scalar()

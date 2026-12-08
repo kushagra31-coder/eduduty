@@ -70,14 +70,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     let resolved = false
 
     // A. Check Supabase native session
-    supabase.auth.getSession().then(({ data: { session: sbSession } }) => {
+    supabase.auth.getSession().then(async ({ data: { session: sbSession } }) => {
       if (sbSession?.user) {
         setSession(sbSession)
         setUser(sbSession.user)
-        const userRole = sbSession.user.user_metadata?.role || 'EXAM_COORDINATOR'
-        setRole(userRole)
-        const facId = sbSession.user.user_metadata?.faculty_id ?? null
-        setFacultyId(facId)
+        let resolvedRole = (sbSession.user.app_metadata?.role as string | undefined) || 'VIEWER'
+        let resolvedFacId = (sbSession.user.app_metadata?.faculty_id as number | undefined) ?? null
+        try {
+          const meRes = await fetch(`${API_BASE}/auth/me`, {
+            headers: { Authorization: `Bearer ${sbSession.access_token}` },
+          })
+          if (meRes.ok) {
+            const me = await meRes.json()
+            if (me?.role) resolvedRole = me.role
+            resolvedFacId = me?.faculty_id ?? resolvedFacId
+          }
+        } catch {
+          // Fallback to authoritative app_metadata claims if backend is unreachable during boot
+        }
+        setRole(resolvedRole)
+        setFacultyId(resolvedFacId)
         resolved = true
         setLoading(false)
         return
@@ -151,8 +163,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (sbSession?.user) {
         setSession(sbSession)
         setUser(sbSession.user)
-        const userRole = sbSession.user.user_metadata?.role || 'EXAM_COORDINATOR'
+        const userRole = (sbSession.user.app_metadata?.role as string | undefined) || 'VIEWER'
         setRole(userRole)
+        const facId = (sbSession.user.app_metadata?.faculty_id as number | undefined) ?? null
+        setFacultyId(facId)
+        fetch(`${API_BASE}/auth/me`, {
+          headers: { Authorization: `Bearer ${sbSession.access_token}` },
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((me) => {
+            if (me?.role) setRole(me.role)
+            if (me && 'faculty_id' in me) setFacultyId(me.faculty_id ?? null)
+          })
+          .catch(() => {})
       } else {
         // If not a demo session, clear state
         const stored = localStorage.getItem('eduduty_auth_session')
@@ -160,6 +183,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setSession(null)
           setUser(null)
           setRole(null)
+          setFacultyId(null)
         }
       }
       setLoading(false)

@@ -15,6 +15,8 @@ import {
   RefreshCw, UserCheck, ShieldCheck, Printer, UserPlus,
   ChevronRight, Edit3, Trash2
 } from 'lucide-react'
+import { apiFetch, getApiErrorMessage, openAuthenticatedFile } from '@/lib/api'
+import { useAuth } from '@/lib/auth/context'
 
 type Exam = { id: number; label: string; exam_date: string | null; time_slot: string | null; class_id: number | null; class_name?: string | null; year?: number | null; display_name?: string | null }
 
@@ -95,13 +97,15 @@ export default function DutiesPage() {
   const [manualFacultyId, setManualFacultyId] = useState<string>("")
 
   const { toast } = useToast()
+  const { session, loading: authLoading } = useAuth()
 
   // Load initial exams, faculty, rooms
   useEffect(() => {
+    if (authLoading || !session) return
     Promise.all([
-      fetch("/api/mst/exams").then((r) => (r.ok ? r.json() : [])),
-      fetch("/api/faculty").then((r) => (r.ok ? r.json() : [])),
-      fetch("/api/rooms").then((r) => (r.ok ? r.json() : [])),
+      apiFetch("/mst/exams").then((r) => (r.ok ? r.json() : [])),
+      apiFetch("/faculty").then((r) => (r.ok ? r.json() : [])),
+      apiFetch("/rooms").then((r) => (r.ok ? r.json() : [])),
     ])
       .then(([e, f, r]) => {
         setExams(e)
@@ -113,13 +117,14 @@ export default function DutiesPage() {
         }
       })
       .catch(() => {})
-  }, [])
+  }, [authLoading, session])
 
   // Load active duties for the selected exam
   const loadActiveDuties = useCallback(async (id: number) => {
+    if (authLoading || !session) return
     setLoadingActive(true)
     try {
-      const res = await fetch(`/api/mst/duties/${id}`)
+      const res = await apiFetch(`/mst/duties/${id}`)
       if (res.ok) {
         const data = await res.json()
         setActiveDuties(Array.isArray(data) ? data : (data ? [data] : []))
@@ -132,7 +137,7 @@ export default function DutiesPage() {
     } finally {
       setLoadingActive(false)
     }
-  }, [])
+  }, [authLoading, session, toast])
 
   useEffect(() => {
     if (activeExamId != null) {
@@ -164,12 +169,11 @@ export default function DutiesPage() {
     setBusy(true)
     setProposalResult(null)
     try {
-      const res = await fetch("/api/mst/duties/auto-schedule", {
+      const res = await apiFetch("/mst/duties/auto-schedule", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ mst_exam_ids: selectedExams }),
       })
-      if (!res.ok) throw new Error("Scheduler calculation failed")
+      if (!res.ok) throw new Error(await getApiErrorMessage(res, "Scheduler calculation failed"))
       const data: Proposal = await res.json()
       setProposalResult(data)
       setEditableProposal(data.proposal)
@@ -248,12 +252,11 @@ export default function DutiesPage() {
           faculty_id: p.faculty_id,
         })),
       }
-      const res = await fetch("/api/mst/duties/auto-schedule/apply", {
+      const res = await apiFetch("/mst/duties/auto-schedule/apply", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       })
-      if (!res.ok) throw new Error("Application failed")
+      if (!res.ok) throw new Error(await getApiErrorMessage(res, "Application failed"))
       const data = await res.json()
       toast({
         title: `Applied ${data.applied} duties successfully`,
@@ -276,11 +279,11 @@ export default function DutiesPage() {
   const handleReassignActiveDuty = async (roomId: number, facultyId: number) => {
     if (activeExamId == null) return
     try {
-      await fetch("/api/mst/duties/assign", {
+      const res = await apiFetch("/mst/duties/assign", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ mst_exam_id: activeExamId, room_id: roomId, faculty_id: facultyId }),
       })
+      if (!res.ok) throw new Error(await getApiErrorMessage(res, "Reassign failed"))
       toast({ title: "Duty Reassigned" })
       loadActiveDuties(activeExamId)
     } catch (e) {
@@ -292,7 +295,8 @@ export default function DutiesPage() {
   const handleUnassignActiveDuty = async (dutyId: number) => {
     if (activeExamId == null) return
     try {
-      await fetch(`/api/mst/duties/unassign/${dutyId}`, { method: "POST" })
+      const res = await apiFetch(`/mst/duties/unassign/${dutyId}`, { method: "POST" })
+      if (!res.ok) throw new Error(await getApiErrorMessage(res, "Unassign failed"))
       toast({ title: "Duty unassigned" })
       loadActiveDuties(activeExamId)
     } catch (e) {
@@ -304,15 +308,15 @@ export default function DutiesPage() {
   const handleManualAssign = async () => {
     if (!activeExamId || !manualRoomId || !manualFacultyId) return
     try {
-      await fetch("/api/mst/duties/assign", {
+      const res = await apiFetch("/mst/duties/assign", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           mst_exam_id: activeExamId,
           room_id: Number(manualRoomId),
           faculty_id: Number(manualFacultyId),
         }),
       })
+      if (!res.ok) throw new Error(await getApiErrorMessage(res, "Assign failed"))
       toast({ title: "Invigilator assigned" })
       setShowManualModal(false)
       setManualRoomId("")
@@ -714,15 +718,19 @@ export default function DutiesPage() {
                 Assign Duty
               </Button>
               {activeExamId != null && (
-                <a
-                  href={`/api/pdf/duties/${activeExamId}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center justify-center rounded-md border border-input bg-background hover:bg-accent hover:text-accent-foreground h-9 px-3 text-xs gap-1.5 shadow-sm font-medium transition-colors"
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-9 gap-1.5 text-xs shadow-sm"
+                  onClick={() =>
+                    openAuthenticatedFile(`/pdf/duties/${activeExamId}`).catch((e) =>
+                      toast({ title: "Print failed", description: (e as Error).message, variant: "destructive" })
+                    )
+                  }
                 >
                   <Printer className="h-3.5 w-3.5" />
                   Print Roster
-                </a>
+                </Button>
               )}
             </div>
           </div>

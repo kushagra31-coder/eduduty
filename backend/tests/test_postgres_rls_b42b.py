@@ -568,7 +568,7 @@ def test_17_migration_007_upgrade_and_downgrade_cycle(pg_admin_url):
 
     with eng.connect() as conn:
         rev = conn.execute(text("SELECT version_num FROM alembic_version;")).scalar()
-        assert rev in ("007_implement_faculty_rls", "008_trusted_identity_context", "009_harden_rls_ownership", "010_retire_insecure_dev_key")
+        assert rev in ("007_implement_faculty_rls", "008_trusted_identity_context", "009_harden_rls_ownership", "010_retire_insecure_dev_key", "011_supabase_prod_hardening")
 
         # Verify RLS re-enabled
         rls_active = conn.execute(text("SELECT relrowsecurity FROM pg_class WHERE relname = 'students';")).scalar()

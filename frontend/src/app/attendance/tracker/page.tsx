@@ -18,8 +18,8 @@ import {
   ServerOff, Plus, GraduationCap, Sparkles, Search, Printer,
   Building2, ChevronRight, Check
 } from "lucide-react"
-
-const API = "/api"
+import { apiFetchJson as api, openAuthenticatedFile } from "@/lib/api"
+import { useAuth } from "@/lib/auth/context"
 
 type Exam = { id: number; label: string; exam_date: string | null; time_slot: string | null; class_id: number | null; class_name?: string | null; year?: number | null; display_name?: string | null }
 type Room = { id: number; room_number: string; capacity: number | null }
@@ -47,15 +47,6 @@ type Duty = { id: number; room_id: number; room_number: string; faculty_id: numb
 type ClassInfo = { id: number; name: string; branch: string; year?: number; section?: string }
 
 type Mark = "Present" | "Absent" | null
-
-async function api(path: string, init?: RequestInit) {
-  const res = await fetch(`${API}${path}`, init)
-  if (!res.ok) {
-    const detail = await res.json().catch(() => ({}))
-    throw new Error((detail as { detail?: string }).detail || `Request failed (${res.status})`)
-  }
-  return res.json()
-}
 
 function nextMark(m: Mark): Mark {
   return m === "Present" ? "Absent" : "Present"
@@ -144,6 +135,7 @@ function StudentRow({
 
 export default function SeatingTrackerPage() {
   const { toast } = useToast()
+  const { session, loading: authLoading } = useAuth()
   const [exams, setExams] = useState<Exam[]>([])
   const [examId, setExamId] = useState<number | null>(null)
   const [rooms, setRooms] = useState<Room[]>([])
@@ -179,10 +171,10 @@ export default function SeatingTrackerPage() {
     setLoading(true)
     try {
       const [seatData, attData, facData, dutyData] = await Promise.all([
-        api(`/mst/seating/${id}`),
-        api(`/mst/attendance/${id}`),
-        api(`/mst/faculty-status?mst_exam_id=${id}`).catch(() => []),
-        api(`/mst/duties/${id}`).catch(() => []),
+        api<RoomSeating[]>(`/mst/seating/${id}`),
+        api<{ student_id: number; status: string }[]>(`/mst/attendance/${id}`),
+        api<FacultyStatus[]>(`/mst/faculty-status?mst_exam_id=${id}`).catch(() => []),
+        api<Duty[]>(`/mst/duties/${id}`).catch(() => []),
       ])
       setSeating(seatData)
       const m: Record<number, Mark> = {}
@@ -201,7 +193,8 @@ export default function SeatingTrackerPage() {
 
   // Initial load
   useEffect(() => {
-    Promise.all([api("/mst/exams"), api("/rooms"), api("/classes")])
+    if (authLoading || !session) return
+    Promise.all([api<Exam[]>("/mst/exams"), api<Room[]>("/rooms"), api<ClassInfo[]>("/classes")])
       .then(([e, r, c]) => {
         setExams(e)
         setRooms(r)
@@ -213,14 +206,14 @@ export default function SeatingTrackerPage() {
         setSelectedRoomIds(r.map((x: Room) => x.id))
       })
       .catch(() => setOffline(true))
-  }, [])
+  }, [authLoading, session])
 
   // Exam changed
   useEffect(() => {
-    if (examId == null) return
+    if (authLoading || !session || examId == null) return
     setOffline(false)
     loadAll(examId)
-  }, [examId])
+  }, [authLoading, session, examId])
 
   // Flattened seated students
   const seatedStudents = useMemo(() => {
@@ -287,7 +280,7 @@ export default function SeatingTrackerPage() {
 
     setBusy(true)
     try {
-      const res = await api("/mst/seating/generate", {
+      const res = await api<{ seats_created: number; students_seated: number }>("/mst/seating/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ mst_exam_id: examId, room_ids: selectedRoomIds }),
@@ -330,7 +323,7 @@ export default function SeatingTrackerPage() {
     }
     setBusy(true)
     try {
-      const created = await api("/mst/exams", {
+      const created = await api<{ id: number; label: string }>("/mst/exams", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -340,7 +333,7 @@ export default function SeatingTrackerPage() {
           class_id: Number(newExam.class_id),
         }),
       })
-      const e = await api("/mst/exams")
+      const e = await api<Exam[]>("/mst/exams")
       setExams(e)
       setExamId(created.id)
       toast({ title: "Exam Scheduled", description: `${created.label} (${newExam.exam_date} ${newExam.time_slot}) is configured with duty clash constraints.` })
@@ -361,7 +354,7 @@ export default function SeatingTrackerPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ room_number: newRoom.room_number.trim(), capacity: Number(newRoom.capacity) || 60 }),
       })
-      const updatedRooms = await api("/rooms")
+      const updatedRooms = await api<Room[]>("/rooms")
       setRooms(updatedRooms)
       setSelectedRoomIds((prev) => [...prev, updatedRooms[updatedRooms.length - 1].id])
       setNewRoom({ room_number: "", capacity: "60" })
@@ -381,7 +374,7 @@ export default function SeatingTrackerPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ mst_exam_id: examId, room_id: roomId, faculty_id: Number(fid) }),
       })
-      const [d, f] = await Promise.all([api(`/mst/duties/${examId}`), api(`/mst/faculty-status?mst_exam_id=${examId}`)])
+      const [d, f] = await Promise.all([api<Duty[]>(`/mst/duties/${examId}`), api<FacultyStatus[]>(`/mst/faculty-status?mst_exam_id=${examId}`)])
       setDuties(d)
       setFaculty(f)
       toast({ title: "Invigilator assigned" })
@@ -395,7 +388,7 @@ export default function SeatingTrackerPage() {
     if (examId == null) return
     try {
       await api(`/mst/duties/unassign/${dutyId}`, { method: "POST" })
-      const [d, f] = await Promise.all([api(`/mst/duties/${examId}`), api(`/mst/faculty-status?mst_exam_id=${examId}`)])
+      const [d, f] = await Promise.all([api<Duty[]>(`/mst/duties/${examId}`), api<FacultyStatus[]>(`/mst/faculty-status?mst_exam_id=${examId}`)])
       setDuties(d)
       setFaculty(f)
       toast({ title: "Duty unassigned" })
@@ -509,7 +502,7 @@ export default function SeatingTrackerPage() {
             <div>
               <p className="font-semibold text-sm text-destructive">Backend Server Offline</p>
               <p className="text-xs text-muted-foreground mt-0.5">
-                The FastAPI backend could not be reached. Ensure uvicorn is running on port 8000.
+                Could not reach the backend API server. Verify your deployment or local API connection.
               </p>
             </div>
           </CardContent>
@@ -774,14 +767,17 @@ export default function SeatingTrackerPage() {
                             </td>
                             <td className="py-2.5 px-4 text-right">
                               {examId && (
-                                <a
-                                  href={`/api/pdf/seating/${examId}/${r.room_id}`}
-                                  target="_blank"
-                                  rel="noreferrer"
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openAuthenticatedFile(`/pdf/seating/${examId}/${r.room_id}`).catch((e) =>
+                                      toast({ title: "PDF failed", description: (e as Error).message, variant: "destructive" })
+                                    )
+                                  }
                                   className="inline-flex items-center gap-1 text-[11px] text-primary hover:underline font-medium"
                                 >
                                   <Printer className="h-3 w-3" /> PDF
-                                </a>
+                                </button>
                               )}
                             </td>
                           </tr>
@@ -941,16 +937,20 @@ export default function SeatingTrackerPage() {
 
                         {/* Export PDF Button */}
                         {examId && (
-                          <a
-                            href={`/api/pdf/seating/${examId}/${room.room_id}`}
-                            target="_blank"
-                            rel="noreferrer"
+                          <Button
+                            variant="outline"
+                            size="sm"
                             title="Download seating chart printable PDF"
-                            className="inline-flex items-center justify-center rounded-md border border-input bg-background hover:bg-accent hover:text-accent-foreground h-8 px-3 text-xs gap-1.5 shadow-sm font-medium transition-colors"
+                            onClick={() =>
+                              openAuthenticatedFile(`/pdf/seating/${examId}/${room.room_id}`).catch((e) =>
+                                toast({ title: "PDF failed", description: (e as Error).message, variant: "destructive" })
+                              )
+                            }
+                            className="h-8 px-3 text-xs gap-1.5 shadow-sm font-medium"
                           >
                             <Printer className="h-3.5 w-3.5" />
                             PDF Chart
-                          </a>
+                          </Button>
                         )}
                       </div>
                     </div>

@@ -8,7 +8,7 @@ from alembic import context
 # Add backend directory to sys.path so database and models can be imported
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from database import Base, SQLALCHEMY_DATABASE_URL
+from database import Base, SQLALCHEMY_DATABASE_URL, _normalize_postgres_url
 import models  # Import all ORM models to populate Base.metadata
 
 # this is the Alembic Config object, which provides
@@ -37,7 +37,9 @@ def get_url() -> str:
     # 2. Environment variable override
     env_url = os.getenv("DATABASE_URL")
     if env_url:
-        return env_url
+        if env_url.strip().startswith("postgres"):
+            return _normalize_postgres_url(env_url)
+        return env_url.strip()
 
     # 3. Fallback to application database URL
     return SQLALCHEMY_DATABASE_URL

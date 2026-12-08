@@ -73,6 +73,9 @@ export async function getApiErrorMessage(res: Response, fallback = `Request fail
   try {
     const data = await res.json()
     if (typeof data?.detail === 'string') return data.detail
+    if (Array.isArray(data?.detail)) {
+      return data.detail.map((e: { msg?: string }) => e.msg || JSON.stringify(e)).join(', ')
+    }
     if (data?.detail?.error?.message) return data.detail.error.message
     if (data?.error?.message) return data.error.message
     if (data?.message) return data.message
@@ -80,4 +83,38 @@ export async function getApiErrorMessage(res: Response, fallback = `Request fail
   } catch {
     return fallback
   }
+}
+
+/**
+ * Fetch an API endpoint with auth, throw a clean Error on failure, and return parsed JSON.
+ */
+export async function apiFetchJson<T = unknown>(endpoint: string, options: RequestInit = {}): Promise<T> {
+  const res = await apiFetch(endpoint, options)
+  if (!res.ok) {
+    throw new Error(await getApiErrorMessage(res))
+  }
+  return res.json() as Promise<T>
+}
+
+/**
+ * Open or download an authenticated binary file (PDF / Excel) via Bearer JWT fetch + Blob URL.
+ */
+export async function openAuthenticatedFile(endpoint: string, downloadFilename?: string): Promise<void> {
+  const res = await apiFetch(endpoint)
+  if (!res.ok) {
+    throw new Error(await getApiErrorMessage(res))
+  }
+  const blob = await res.blob()
+  const blobUrl = URL.createObjectURL(blob)
+  if (downloadFilename) {
+    const a = document.createElement('a')
+    a.href = blobUrl
+    a.download = downloadFilename
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+  } else {
+    window.open(blobUrl, '_blank', 'noopener,noreferrer')
+  }
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000)
 }

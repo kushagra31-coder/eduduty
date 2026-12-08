@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react'
 import { CheckCircle2, AlertTriangle, XCircle } from 'lucide-react'
+import { apiFetch } from '@/lib/api'
 
 type Provider = { name: string; configured: boolean; hint?: string }
 type HealthData = { ready: boolean; providers: Provider[] }
@@ -10,7 +11,7 @@ export default function AIHealthBanner() {
   const [health, setHealth] = useState<HealthData | null>(null)
 
   useEffect(() => {
-    fetch('/api/ai/health').then(r => r.ok ? r.json() : null).then(setHealth).catch(() => {})
+    apiFetch('/ai/health').then(r => r.ok ? r.json() : null).then(setHealth).catch(() => {})
   }, [])
 
   if (!health) return null
@@ -39,7 +40,7 @@ export default function AIHealthBanner() {
         </div>
       ))}
       <p className="text-xs text-muted-foreground pl-6 pt-1">
-        Open <code className="bg-muted px-1 rounded">backend/.env</code>, paste your key, and restart the backend.
+        Configure <code className="bg-muted px-1 rounded">GROQ_API_KEY</code> or <code className="bg-muted px-1 rounded">GEMINI_API_KEY</code> in your backend environment and restart the service.
       </p>
     </div>
   )

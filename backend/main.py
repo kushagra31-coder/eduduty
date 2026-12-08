@@ -1,4 +1,8 @@
-# SECURITY NOTE: MVP does not enforce authentication. Do not deploy to public internet without adding auth middleware.
+import sys
+import os
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Body, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
@@ -6,18 +10,34 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from typing import Union, List, Optional
-from database import engine, get_db
-import models, schemas, crud
-import ai_service, pdf_service, auth
-import pandas as pd
 import io
 import re
-import os
 import json
+import zipfile
 from difflib import SequenceMatcher
 import datetime as _dt
+import pandas as pd
 
-models.Base.metadata.create_all(bind=engine)
+from database import engine, get_db, get_ai_db, is_production_env
+import models, schemas, crud
+import ai_service, pdf_service, auth
+
+from core.security import (
+    SUPER_ADMIN, ADMIN, EXAM_COORDINATOR, FACULTY, INVIGILATOR, VIEWER,
+    validate_production_env,
+)
+from api.dependencies import (
+    get_current_user,
+    require_permission,
+    verify_invigilator_room_assignment,
+    verify_faculty_student_access,
+)
+
+
+validate_production_env()
+
+if not is_production_env():
+    models.Base.metadata.create_all(bind=engine)
 
 # ── Read-only view for the AI + reporting (works on SQLite and Postgres) ──────
 _FOLLOW_UP_VIEW_BODY = """
@@ -93,30 +113,33 @@ def _ensure_ai_views():
     except Exception as exc:
         print(f"warning: could not create views: {exc}", flush=True)
 
-_ensure_ai_views()
+if not is_production_env():
+    _ensure_ai_views()
 
-try:
-    from migrate_unique_constraints import run_unique_constraint_migration
-    run_unique_constraint_migration(engine)
-except Exception as exc:
-    print(f"warning: unique constraint migration: {exc}", flush=True)
+    try:
+        from migrate_unique_constraints import run_unique_constraint_migration
+        run_unique_constraint_migration(engine)
+    except Exception as exc:
+        print(f"warning: unique constraint migration: {exc}", flush=True)
 
-# ── Column migrations (safe – only add if not present) ─────────────────────────
-try:
-    with engine.connect() as _mc:
-        _col_names = [row[1] for row in _mc.execute(models.text("PRAGMA table_info(attendance_records)")).fetchall()]
-        if "batch_label" not in _col_names:
-            _mc.execute(models.text("ALTER TABLE attendance_records ADD COLUMN batch_label VARCHAR(100)"))
-            _mc.commit()
-            print("Migration: added batch_label to attendance_records", flush=True)
-except Exception as _me:
-    print(f"warning: column migration: {_me}", flush=True)
+    # ── Column migrations (safe – only add if not present) ─────────────────────────
+    try:
+        with engine.connect() as _mc:
+            _col_names = [row[1] for row in _mc.execute(models.text("PRAGMA table_info(attendance_records)")).fetchall()]
+            if "batch_label" not in _col_names:
+                _mc.execute(models.text("ALTER TABLE attendance_records ADD COLUMN batch_label VARCHAR(100)"))
+                _mc.commit()
+                print("Migration: added batch_label to attendance_records", flush=True)
+    except Exception as _me:
+        print(f"warning: column migration: {_me}", flush=True)
 
 app = FastAPI(title="MST Operations Portal API")
 
-import os
-
-cors_origins_raw = os.environ.get("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")
+cors_origins_raw = (
+    os.getenv("CORS_ALLOWED_ORIGINS")
+    or os.environ.get("CORS_ORIGINS")
+    or "http://localhost:3000,http://127.0.0.1:3000"
+)
 cors_origins = [o.strip() for o in cors_origins_raw.split(",") if o.strip() and o.strip() != "*"]
 if not cors_origins:
     cors_origins = ["http://localhost:3000", "http://127.0.0.1:3000"]
@@ -141,15 +164,29 @@ def on_startup():
         print(f"DB warm-up skipped: {_e}", flush=True)
 
 @app.get("/")
-def read_root(user: models.User = Depends(auth.get_current_user)):
+def read_root(user: models.User = Depends(get_current_user)):
     return {"message": "MST Operations Portal Backend"}
 
 @app.get("/health")
-def health():
-    return {"status": "ok"}
+def health_check():
+    return {
+        "status": "ok",
+        "environment": os.getenv("APP_ENV", os.getenv("ENVIRONMENT", "development")),
+        "database_dialect": engine.dialect.name,
+    }
+
+
+class DemoLoginRequest(BaseModel):
+    email: str
+
 
 @app.post("/auth/login", response_model=auth.TokenResponse)
 def login(req: auth.LoginRequest, db: Session = Depends(get_db)):
+    if is_production_env():
+        raise HTTPException(
+            status_code=403,
+            detail="Local development login is disabled in production.",
+        )
     role = (req.role or "coordinator").lower()
     user = db.query(models.User).filter_by(email=req.email).first()
     if not user:
@@ -166,9 +203,100 @@ def login(req: auth.LoginRequest, db: Session = Depends(get_db)):
         "name": user.name,
     }
 
+
+@app.get("/auth/status")
+def auth_status():
+    """Return public authentication provider configuration and demo mode status."""
+    import core.security as sec
+    return {
+        "supabase_configured": bool(sec.is_supabase_auth_configured()),
+        "demo_auth_enabled": sec.is_demo_auth_enabled(),
+        "demo_accounts": [
+            {
+                "email": email,
+                "name": acc["name"],
+                "role": acc["role"],
+                "description": f"Role: {acc['role']}" + (f" (Faculty #{acc['faculty_id']})" if acc.get("faculty_id") else ""),
+            }
+            for email, acc in sec.DEMO_ACCOUNTS.items()
+        ] if sec.is_demo_auth_enabled() else [],
+    }
+
+
 @app.get("/auth/me")
-def get_me(user: models.User = Depends(auth.get_current_user)):
-    return {"id": user.id, "name": user.name, "role": user.role, "email": user.email}
+def auth_me(current_user: models.User = Depends(get_current_user)):
+    """Return the authoritative server-resolved user profile and RBAC role."""
+    return {
+        "id": current_user.id,
+        "supabase_uid": current_user.supabase_uid,
+        "email": current_user.email,
+        "name": current_user.name,
+        "role": current_user.role,
+        "faculty_id": current_user.faculty_id,
+    }
+
+
+@app.post("/auth/demo-login")
+def demo_login(req: DemoLoginRequest, db: Session = Depends(get_db)):
+    """
+    Development-only demo login endpoint.
+    Strictly restricted to preconfigured demo identities.
+    Fails closed if ENABLE_DEV_DEMO_AUTH is disabled or if requested email is unauthorized.
+    """
+    import core.security as sec
+    if not sec.is_demo_auth_enabled():
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": {
+                    "code": "DEMO_AUTH_DISABLED",
+                    "message": "Demo authentication is disabled in this environment.",
+                }
+            },
+        )
+    try:
+        token_data = sec.create_demo_jwt(req.email)
+    except ValueError as e:
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "error": {
+                    "code": "INVALID_DEMO_ACCOUNT",
+                    "message": str(e),
+                }
+            },
+        )
+    except PermissionError as e:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": {
+                    "code": "DEMO_AUTH_DISABLED",
+                    "message": str(e),
+                }
+            },
+        )
+
+    email_clean = req.email.strip().lower()
+    acc = sec.DEMO_ACCOUNTS[email_clean]
+    user = db.query(models.User).filter_by(email=email_clean).first()
+    if not user:
+        user = models.User(
+            supabase_uid=acc["sub"],
+            name=acc["name"],
+            role=acc["role"],
+            email=email_clean,
+            faculty_id=acc.get("faculty_id"),
+        )
+        db.add(user)
+        db.commit()
+    else:
+        if user.role != acc["role"] or user.faculty_id != acc.get("faculty_id"):
+            user.role = acc["role"]
+            user.faculty_id = acc.get("faculty_id")
+            db.commit()
+
+    return token_data
 
 
 # ── Attendance upload ──────────────────────────────────────────────────────────
@@ -425,6 +553,23 @@ def get_non_attempted_exams_for_class(db: Session, class_id: int) -> list[models
     return non_attempted
 
 
+def _resolve_active_exam_id(db: Session) -> int:
+    """Resolve the active MST exam without hardcoding ID 1 in production."""
+    exam = db.query(models.MstExam).order_by(models.MstExam.id.desc()).first()
+    if exam:
+        return exam.id
+    if is_production_env():
+        raise HTTPException(
+            status_code=400,
+            detail="No MST exam configured. Please create an MST exam in Settings before uploading attendance.",
+        )
+    new_exam = models.MstExam(label="MST-1")
+    db.add(new_exam)
+    db.commit()
+    db.refresh(new_exam)
+    return new_exam.id
+
+
 def _import_subject_workbook(db: Session, xls, filename: str, class_id: Optional[int] = None, batch_label: Optional[str] = None):
     """Import every per-subject sheet in the workbook."""
     if class_id:
@@ -461,7 +606,7 @@ def _import_subject_workbook(db: Session, xls, filename: str, class_id: Optional
         db.query(models.AttendanceRecord).filter(
             models.AttendanceRecord.subject_id == subject.id,
             models.AttendanceRecord.source_file == filename).delete()
-        db.commit()
+        db.flush()
         n = 0
         for roll, name, attended in parsed["students"]:
             student = crud.get_student_by_roll(db, roll)
@@ -469,7 +614,7 @@ def _import_subject_workbook(db: Session, xls, filename: str, class_id: Optional
                 student = models.Student(roll_number=roll, name=name,
                                          class_id=cls.id)
                 db.add(student)
-                db.commit()
+                db.flush()
                 db.refresh(student)
             else:
                 if student.class_id != cls.id and roll not in seen_conflicts:
@@ -483,7 +628,7 @@ def _import_subject_workbook(db: Session, xls, filename: str, class_id: Optional
                     })
                 if name != "Unknown" and student.name in ("Unknown", "", None):
                     student.name = name
-                    db.commit()
+                    db.flush()
             db.add(models.AttendanceRecord(
                 student_id=student.id,
                 faculty_id=faculty.id if faculty else None,
@@ -496,7 +641,7 @@ def _import_subject_workbook(db: Session, xls, filename: str, class_id: Optional
             ))
             n += 1
             students_seen.add(student.id)
-        db.commit()
+        db.flush()
         total_records += n
         sheets_summary.append({
             "sheet": sh,
@@ -520,7 +665,7 @@ def _import_subject_workbook(db: Session, xls, filename: str, class_id: Optional
         midpoint = (len(unassigned) + 1) // 2
         for i, s in enumerate(unassigned):
             s.batch_number = 1 if i < midpoint else 2
-        db.commit()
+        db.flush()
 
     for sid in students_seen:
         for exam in target_exams:
@@ -548,6 +693,9 @@ def _import_subject_workbook(db: Session, xls, filename: str, class_id: Optional
             "sheets": sheets_summary,
             "class_conflicts": class_conflicts}
 
+MAX_UPLOAD_SIZE = 10 * 1024 * 1024  # 10 MiB limit
+
+
 @app.post("/upload-attendance")
 @app.post("/upload-attendance/")
 async def upload_attendance(
@@ -555,17 +703,60 @@ async def upload_attendance(
     file: UploadFile = File(...),
     class_id: Optional[int] = Form(None),
     batch_label: Optional[str] = Form(None),
-    user: models.User = Depends(auth.require_role("hod", "coordinator", "faculty")),
+    user: models.User = Depends(require_permission("attendance.import")),
     db: Session = Depends(get_db)
 ):
-    if not file.filename.endswith(('.xls', '.xlsx')):
-        raise HTTPException(status_code=400, detail="Invalid file type. Please upload an Excel file.")
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit():
+        if int(content_length) > MAX_UPLOAD_SIZE:
+            raise HTTPException(status_code=413, detail="File size exceeds maximum permitted limit of 10 MiB.")
 
-    contents = await file.read()
+    filename = (file.filename or "").strip()
+    if not filename.lower().endswith(('.xls', '.xlsx')):
+        raise HTTPException(status_code=400, detail="Invalid file extension. Please upload an Excel file (.xls or .xlsx).")
+
+    CHUNK_SIZE = 64 * 1024
+    contents = bytearray()
+    while True:
+        chunk = await file.read(CHUNK_SIZE)
+        if not chunk:
+            break
+        contents.extend(chunk)
+        if len(contents) > MAX_UPLOAD_SIZE:
+            raise HTTPException(status_code=413, detail="File size exceeds maximum permitted limit of 10 MiB.")
+
+    if len(contents) == 0:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    is_xlsx = contents.startswith(b"PK\x03\x04") or contents.startswith(b"PK\x05\x06")
+    is_xls = contents.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+    if not (is_xlsx or is_xls):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid or corrupt Excel file format: magic header signature does not match XLS or XLSX.",
+        )
+
+    if is_xlsx:
+        try:
+            with zipfile.ZipFile(io.BytesIO(bytes(contents))) as zf:
+                infolist = zf.infolist()
+                if len(infolist) > 100:
+                    raise HTTPException(status_code=400, detail="Excel ZIP archive exceeds maximum permitted entry limit (100 entries).")
+                uncompressed_size = sum(z.file_size for z in infolist)
+                if uncompressed_size > 50 * 1024 * 1024:
+                    raise HTTPException(status_code=400, detail="Excel ZIP archive exceeds maximum permitted uncompressed size limit (50 MiB).")
+                if len(contents) > 0 and (uncompressed_size / len(contents)) > 100.0 and uncompressed_size > 1 * 1024 * 1024:
+                    raise HTTPException(status_code=400, detail="Excel ZIP archive decompression ratio exceeds safety limits.")
+        except zipfile.BadZipFile:
+            raise HTTPException(status_code=400, detail="Invalid or corrupt Excel ZIP archive.")
+
     try:
-        xls = pd.ExcelFile(io.BytesIO(contents))
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Could not read Excel file: {e}")
+        xls = pd.ExcelFile(io.BytesIO(bytes(contents)))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Could not parse Excel file: corrupt spreadsheet structure or invalid formatting.")
+
+    if len(xls.sheet_names) > 20:
+        raise HTTPException(status_code=400, detail="Excel workbook exceeds maximum permitted sheet count (20).")
 
     target_class_id = class_id
     if target_class_id is None:
@@ -587,7 +778,7 @@ async def upload_attendance(
 
     # Infer target class from filename if still not found
     if target_class_id is None:
-        clean_fn = re.sub(r"[^A-Za-z0-9]", "", file.filename.upper())
+        clean_fn = re.sub(r"[^A-Za-z0-9]", "", filename.upper())
         for c in db.query(models.Class).all():
             c_name_clean = re.sub(r"[^A-Za-z0-9]", "", c.name.upper())
             if c_name_clean and (c_name_clean in clean_fn or clean_fn.startswith(c_name_clean)):
@@ -597,28 +788,36 @@ async def upload_attendance(
     # Per-subject workbook (e.g. CI-1 IV.xlsx): one sheet per subject with
     # 'Subject Code' / 'Enrollment No.' headers — parse every subject sheet.
     try:
-        probe = [_parse_subject_sheet(xls.parse(sh, header=None))
-                 for sh in xls.sheet_names]
+        probe = []
+        for sh in xls.sheet_names:
+            df_sheet = xls.parse(sh, header=None)
+            if len(df_sheet) > 10000 or len(df_sheet.columns) > 100:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Sheet '{sh}' exceeds maximum permitted dimensions (10,000 rows x 100 columns).",
+                )
+            probe.append(_parse_subject_sheet(df_sheet))
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Could not read Excel file: {e}")
+        raise HTTPException(status_code=400, detail=f"Could not parse Excel file: {e}")
+
     if any(p for p in probe):
         try:
-            return _import_subject_workbook(db, xls, file.filename, class_id=target_class_id, batch_label=batch_label or file.filename)
+            return _import_subject_workbook(db, xls, filename, class_id=target_class_id, batch_label=batch_label or filename)
+        except HTTPException:
+            db.rollback()
+            raise
         except Exception as exc:
-            import traceback
-            traceback.print_exc()
+            db.rollback()
             raise HTTPException(status_code=400, detail=f"Subject workbook import failed: {exc}")
 
-    # Flat fallback: if target_class_id still unassigned, pick first registered class
+    # Flat fallback requires explicit or inferrable class_id
     if not target_class_id:
-        first_cls = db.query(models.Class).order_by(models.Class.id.asc()).first()
-        if first_cls:
-            target_class_id = first_cls.id
-        else:
-            raise HTTPException(
-                status_code=422,
-                detail="class_id is required for flat attendance file upload"
-            )
+        raise HTTPException(
+            status_code=422,
+            detail="class_id is required for flat attendance file upload",
+        )
     target_class = db.query(models.Class).filter_by(id=target_class_id).first()
     if not target_class:
         raise HTTPException(status_code=404, detail=f"Class with id {target_class_id} not found")
@@ -721,7 +920,7 @@ async def upload_attendance(
 
 @app.get("/import-batches")
 def list_import_batches(
-    user: models.User = Depends(auth.get_current_user),
+    user: models.User = Depends(require_permission("attendance.read")),
     db: Session = Depends(get_db)
 ):
     """List all named import batches with record counts."""
@@ -771,7 +970,7 @@ def list_import_batches(
 @app.delete("/import-batches/{batch_label:path}")
 def delete_import_batch(
     batch_label: str,
-    user: models.User = Depends(auth.require_role("hod", "coordinator")),
+    user: models.User = Depends(require_permission("attendance.import")),
     db: Session = Depends(get_db)
 ):
     """
@@ -820,20 +1019,28 @@ def delete_import_batch(
 @app.get("/dashboard/stats")
 def dashboard_stats(
     mst_exam_id: Optional[int] = None,
-    user: models.User = Depends(auth.get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_permission("reports.read")),
 ):
     if mst_exam_id:
         exam = db.query(models.MstExam).filter_by(id=mst_exam_id).first()
     else:
-        exam = db.query(models.MstExam).order_by(models.MstExam.id.asc()).first()
+        latest_elig_exam_id = (
+            db.query(models.MstEligibility.mst_exam_id)
+            .order_by(models.MstEligibility.mst_exam_id.desc())
+            .limit(1)
+            .scalar()
+        )
+        if latest_elig_exam_id:
+            exam = db.query(models.MstExam).filter_by(id=latest_elig_exam_id).first()
+        else:
+            exam = db.query(models.MstExam).order_by(models.MstExam.id.desc()).first()
 
-    exam_label = exam.label if exam else "MST-1"
-    resolved_exam_id = exam.id if exam else 1
+    exam_label = exam.label if exam else "No Active Exam"
 
     students = db.query(models.Student).all()
     classes = {c.id: c for c in db.query(models.Class).all()}
-    elig_rows = db.query(models.MstEligibility).filter_by(mst_exam_id=resolved_exam_id).all() if exam else []
+    elig_rows = db.query(models.MstEligibility).filter_by(mst_exam_id=exam.id).all() if exam else []
     elig_by_student = {e.student_id: e for e in elig_rows}
 
     total = len(students)
@@ -908,7 +1115,7 @@ def dashboard_stats(
                 "at": at,
             })
 
-    duties_q = db.query(models.InvigilationDuty).filter_by(mst_exam_id=resolved_exam_id).all() if exam else []
+    duties_q = db.query(models.InvigilationDuty).filter_by(mst_exam_id=exam.id).all() if exam else []
     n_duties_assigned = sum(1 for d in duties_q if d.status == "Assigned")
     n_duties_unfilled = sum(1 for d in duties_q if d.status == "Unfilled")
 
@@ -939,7 +1146,7 @@ def dashboard_stats(
 @app.get("/eligibility/{mst_exam_id}", response_model=list[schemas.MstEligibilityDisplay])
 def get_eligibility(
     mst_exam_id: int,
-    user: models.User = Depends(auth.get_current_user),
+    user: models.User = Depends(require_permission("eligibility.read")),
     db: Session = Depends(get_db)
 ):
     return crud.get_mst_eligibility(db, mst_exam_id)
@@ -949,7 +1156,7 @@ def override_eligibility(
     eligibility_id: int,
     override: bool = Body(...),
     reason: str = Body(...),
-    user: models.User = Depends(auth.require_role("hod", "coordinator")),
+    user: models.User = Depends(require_permission("eligibility.override")),
     db: Session = Depends(get_db)
 ):
     if not reason or not reason.strip():
@@ -970,15 +1177,16 @@ class WriteConfirmRequest(BaseModel):
 @app.post("/ai/query")
 async def ai_query(
     req: AIMessageRequest,
-    user: models.User = Depends(auth.get_current_user),
-    db: Session = Depends(get_db)
+    user: models.User = Depends(require_permission("ai.read")),
+    db: Session = Depends(get_db),
+    read_db: Session = Depends(get_ai_db),
 ):
     """
     Route a natural language message to read / write-proposal / pdf path.
     Returns { type, content }
     """
     try:
-        result = await ai_service.handle_ai_message(req.message, db)
+        result = await ai_service.handle_ai_message(req.message, db, read_db=read_db)
         return result
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -986,7 +1194,7 @@ async def ai_query(
 @app.post("/ai/confirm-write")
 def ai_confirm_write(
     req: WriteConfirmRequest,
-    user: models.User = Depends(auth.require_role("hod", "coordinator")),
+    user: models.User = Depends(require_permission("ai.write")),
     db: Session = Depends(get_db)
 ):
     """
@@ -1006,10 +1214,13 @@ def ai_confirm_write(
 @app.get("/pdf/student/{roll_number}")
 def get_student_pdf(
     roll_number: str,
-    user: models.User = Depends(auth.require_role("hod", "coordinator", "faculty")),
+    user: models.User = Depends(require_permission("reports.read")),
     db: Session = Depends(get_db)
 ):
     """Generate and stream a formal student record PDF."""
+    student = db.query(models.Student).filter_by(roll_number=roll_number).first()
+    if student:
+        verify_faculty_student_access(db, user, student.id)
     try:
         pdf_bytes = pdf_service.build_student_pdf(roll_number, db)
         return Response(
@@ -1026,7 +1237,7 @@ def get_student_pdf(
 def get_seating_pdf(
     mst_exam_id: int,
     room_id: int,
-    user: models.User = Depends(auth.require_role("hod", "coordinator", "faculty", "invigilator")),
+    user: models.User = Depends(require_permission("seating.read")),
     db: Session = Depends(get_db)
 ):
     """Generate and stream a seating chart + signature sheet PDF."""
@@ -1048,15 +1259,40 @@ def get_seating_pdf(
 @app.get("/pdf/student/{roll_number}/html")
 def get_student_html(
     roll_number: str,
-    user: models.User = Depends(auth.require_role("hod", "coordinator", "faculty")),
+    user: models.User = Depends(require_permission("reports.read")),
     db: Session = Depends(get_db)
 ):
     """Debug: returns raw HTML preview without WeasyPrint installed."""
+    student = db.query(models.Student).filter_by(roll_number=roll_number).first()
+    if student:
+        verify_faculty_student_access(db, user, student.id)
     try:
         html = pdf_service.build_student_record_html(roll_number, db)
         return Response(content=html, media_type="text/html")
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
+
+
+@app.get("/pdf/duties/{mst_exam_id}")
+def get_duties_pdf(
+    mst_exam_id: int,
+    user: models.User = Depends(require_permission("duty.read")),
+    db: Session = Depends(get_db),
+):
+    """Generate and stream the invigilation duties roster PDF for an exam."""
+    try:
+        pdf_bytes = pdf_service.build_duties_pdf(mst_exam_id, db)
+        exam = db.query(models.MstExam).filter_by(id=mst_exam_id).first()
+        fname = f"duties_{exam.label if exam else mst_exam_id}.pdf"
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f"inline; filename={fname}"},
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
 
 
 # ── Timetable ──────────────────────────────────────────────────────────────────
@@ -1065,16 +1301,25 @@ from fastapi import APIRouter
 timetable_router = APIRouter(prefix="/timetable", tags=["timetable"])
 
 @timetable_router.post("/version", response_model=schemas.TimetableVersionOut)
-def create_timetable_version(v: schemas.TimetableVersionCreate, db: Session = Depends(get_db)):
+def create_timetable_version(
+    v: schemas.TimetableVersionCreate,
+    user: models.User = Depends(require_permission("exam.update")),
+    db: Session = Depends(get_db),
+):
     return crud.create_timetable_version(db, v)
 
 @timetable_router.post("/entry", response_model=schemas.TimetableEntryOut)
-def create_timetable_entry(e: schemas.TimetableEntryCreate, db: Session = Depends(get_db)):
+def create_timetable_entry(
+    e: schemas.TimetableEntryCreate,
+    user: models.User = Depends(require_permission("exam.update")),
+    db: Session = Depends(get_db),
+):
     return crud.create_timetable_entry(db, e)
 
 @timetable_router.post("/entries/bulk")
 def create_timetable_entries_bulk(
     entries: list[schemas.TimetableEntryCreate],
+    user: models.User = Depends(require_permission("exam.update")),
     db: Session = Depends(get_db),
 ):
     crud.bulk_create_timetable_entries(db, entries)
@@ -1084,6 +1329,7 @@ def create_timetable_entries_bulk(
 def get_class_timetable(
     class_id: int,
     semester: str = None,
+    user: models.User = Depends(require_permission("exam.read")),
     db: Session = Depends(get_db),
 ):
     return crud.get_timetable_for_class(db, class_id, semester)
@@ -1091,6 +1337,7 @@ def get_class_timetable(
 @timetable_router.post("/availability", response_model=list[schemas.FacultyAvailabilityResult])
 def faculty_availability(
     check: schemas.FacultyAvailabilityCheck,
+    user: models.User = Depends(require_permission("exam.read")),
     db: Session = Depends(get_db),
 ):
     return crud.check_faculty_availability(
@@ -1104,14 +1351,14 @@ app.include_router(timetable_router)
 
 @app.get("/classes", response_model=list[schemas.ClassOut])
 def list_classes(
-    user: models.User = Depends(auth.get_current_user),
+    user: models.User = Depends(require_permission("student.read")),
     db: Session = Depends(get_db)
 ):
     return crud.get_classes(db)
 
 @app.get("/faculty")
 def list_faculty(
-    user: models.User = Depends(auth.require_role("hod", "coordinator")),
+    user: models.User = Depends(require_permission("faculty.read")),
     db: Session = Depends(get_db)
 ):
     rows = db.query(models.Faculty).all()
@@ -1150,7 +1397,7 @@ class FacultyUpdate(BaseModel):
 @app.post("/faculty")
 def create_faculty(
     req: FacultyCreate,
-    user: models.User = Depends(auth.require_role("hod", "coordinator")),
+    user: models.User = Depends(require_permission("faculty.manage")),
     db: Session = Depends(get_db)
 ):
     f = models.Faculty(
@@ -1173,7 +1420,7 @@ def create_faculty(
 def update_faculty(
     faculty_id: int,
     req: FacultyUpdate,
-    user: models.User = Depends(auth.require_role("hod", "coordinator")),
+    user: models.User = Depends(require_permission("faculty.manage")),
     db: Session = Depends(get_db)
 ):
     f = db.query(models.Faculty).filter_by(id=faculty_id).first()
@@ -1208,7 +1455,7 @@ class ClassCreate(BaseModel):
 @app.post("/classes", response_model=schemas.ClassOut)
 def create_class(
     req: ClassCreate,
-    user: models.User = Depends(auth.require_role("hod", "coordinator")),
+    user: models.User = Depends(require_permission("faculty.manage")),
     db: Session = Depends(get_db)
 ):
     c = models.Class(name=req.name, branch=req.branch, year=req.year, section=req.section)
@@ -1263,7 +1510,7 @@ def _seat_student_out(s, el=None):
 
 @app.get("/mst/exams", response_model=list[schemas.MstExamOut])
 def list_mst_exams(
-    user: models.User = Depends(auth.get_current_user),
+    user: models.User = Depends(require_permission("exam.read")),
     db: Session = Depends(get_db)
 ):
     exams = db.query(models.MstExam).order_by(models.MstExam.id.asc()).all()
@@ -1290,7 +1537,7 @@ def list_mst_exams(
 @app.post("/mst/exams", response_model=schemas.MstExamOut)
 def create_mst_exam(
     req: schemas.MstExamCreate,
-    user: models.User = Depends(auth.require_role("hod", "coordinator")),
+    user: models.User = Depends(require_permission("exam.create")),
     db: Session = Depends(get_db)
 ):
     if not req.label or not req.label.strip():
@@ -1335,7 +1582,7 @@ def create_mst_exam(
 
 @app.get("/rooms", response_model=list[schemas.RoomOut])
 def list_rooms(
-    user: models.User = Depends(auth.get_current_user),
+    user: models.User = Depends(require_permission("seating.read")),
     db: Session = Depends(get_db)
 ):
     return db.query(models.Room).order_by(models.Room.room_number).all()
@@ -1344,7 +1591,7 @@ def list_rooms(
 @app.post("/rooms", response_model=schemas.RoomOut)
 def create_room(
     req: schemas.RoomCreate,
-    user: models.User = Depends(auth.require_role("hod", "coordinator")),
+    user: models.User = Depends(require_permission("seating.manage")),
     db: Session = Depends(get_db)
 ):
     room = models.Room(room_number=req.room_number, capacity=req.capacity)
@@ -1357,7 +1604,7 @@ def create_room(
 @app.post("/mst/seating/generate")
 def generate_seating(
     req: schemas.SeatingGenerateIn,
-    user: models.User = Depends(auth.require_role("hod", "coordinator")),
+    user: models.User = Depends(require_permission("seating.generate")),
     db: Session = Depends(get_db)
 ):
     exam = db.query(models.MstExam).filter_by(id=req.mst_exam_id).first()
@@ -1472,7 +1719,7 @@ def generate_seating(
 @app.get("/mst/seating/{mst_exam_id}")
 def get_seating(
     mst_exam_id: int,
-    user: models.User = Depends(auth.get_current_user),
+    user: models.User = Depends(require_permission("seating.read")),
     db: Session = Depends(get_db)
 ):
     seats = db.query(models.Seat).filter_by(mst_exam_id=mst_exam_id).all()
@@ -1528,50 +1775,35 @@ def get_seating(
 @app.post("/mst/attendance/mark", response_model=schemas.AttendanceMarkOut)
 def mark_attendance(
     req: schemas.MarkAttendanceIn,
-    user: models.User = Depends(auth.require_role("invigilator", "coordinator", "hod")),
+    user: models.User = Depends(require_permission("attendance.mark")),
     db: Session = Depends(get_db)
 ):
     if req.status not in ("Present", "Absent"):
         raise HTTPException(status_code=400, detail="status must be Present or Absent")
 
-    if user.role == "invigilator":
-        fac = db.query(models.Faculty).filter(
-            or_(models.Faculty.email == user.email, models.Faculty.name == user.name)
-        ).first()
-        if not fac:
-            raise HTTPException(status_code=403, detail="Invigilator not mapped to faculty record")
-        fac_duties = db.query(models.InvigilationDuty).filter_by(
-            mst_exam_id=req.mst_exam_id, faculty_id=fac.id
-        ).all()
-        if not fac_duties:
-            raise HTTPException(status_code=403, detail="Invigilator not assigned to this exam")
-        assigned_room_ids = {d.room_id for d in fac_duties}
-        seat = db.query(models.MstSeat).filter(
-            models.MstSeat.mst_exam_id == req.mst_exam_id,
-            or_(models.MstSeat.left_student == req.student_id, models.MstSeat.right_student == req.student_id)
-        ).first()
-        if seat and seat.room_id not in assigned_room_ids:
-            raise HTTPException(status_code=403, detail="Invigilator not assigned to the room where student is seated")
+    verify_invigilator_room_assignment(db, user, mst_exam_id=req.mst_exam_id, student_id=req.student_id)
 
-    elig = db.query(models.MstEligibility).filter_by(
-        mst_exam_id=req.mst_exam_id, student_id=req.student_id).first()
-    rule = db.query(models.SystemRule).filter_by(key="seat_min_pct").first()
-    seat_min_pct = float(rule.value) if rule and rule.value else 45.0
-    markable, reason = is_student_seated_or_markable(elig, seat_min_pct)
-    if not markable:
-        raise HTTPException(status_code=403, detail=f"Student not eligible for exam: {reason}")
+    elig_count = db.query(models.MstEligibility).filter_by(mst_exam_id=req.mst_exam_id).count()
+    if elig_count > 0:
+        elig = db.query(models.MstEligibility).filter_by(
+            mst_exam_id=req.mst_exam_id, student_id=req.student_id).first()
+        rule = db.query(models.SystemRule).filter_by(key="seat_min_pct").first()
+        seat_min_pct = float(rule.value) if rule and rule.value else 45.0
+        markable, reason = is_student_seated_or_markable(elig, seat_min_pct)
+        if not markable:
+            raise HTTPException(status_code=403, detail=f"Student not eligible for exam: {reason}")
 
     att = db.query(models.MstAttempt).filter_by(
         mst_exam_id=req.mst_exam_id, student_id=req.student_id).first()
     if not att:
         att = models.MstAttempt(
             mst_exam_id=req.mst_exam_id, student_id=req.student_id,
-            status=req.status, marked_by=user.id,
+            status=req.status, marked_by=user.faculty_id,
         )
         db.add(att)
     else:
         att.status = req.status
-        att.marked_by = user.id
+        att.marked_by = user.faculty_id
     att.marked_at = _dt.datetime.utcnow()
     db.commit()
     db.refresh(att)
@@ -1583,7 +1815,7 @@ def mark_attendance(
 @app.post("/mst/attendance/mark-bulk", response_model=schemas.AttendanceMarkBulkOut)
 def mark_attendance_bulk(
     req: schemas.MarkAttendanceBulkIn,
-    user: models.User = Depends(auth.require_role("invigilator", "coordinator", "hod")),
+    user: models.User = Depends(require_permission("attendance.mark")),
     db: Session = Depends(get_db)
 ):
     if req.status not in ("Present", "Absent"):
@@ -1593,28 +1825,11 @@ def mark_attendance_bulk(
     if not exam:
         raise HTTPException(status_code=404, detail="Exam not found")
 
-    if user.role == "invigilator":
-        fac = db.query(models.Faculty).filter(
-            or_(models.Faculty.email == user.email, models.Faculty.name == user.name)
-        ).first()
-        if not fac:
-            raise HTTPException(status_code=403, detail="Invigilator not mapped to faculty record")
-        fac_duties = db.query(models.InvigilationDuty).filter_by(
-            mst_exam_id=req.mst_exam_id, faculty_id=fac.id
-        ).all()
-        if not fac_duties:
-            raise HTTPException(status_code=403, detail="Invigilator not assigned to this exam")
-        assigned_room_ids = {d.room_id for d in fac_duties}
-        seats = db.query(models.MstSeat).filter(
-            models.MstSeat.mst_exam_id == req.mst_exam_id,
-            or_(
-                models.MstSeat.left_student.in_(req.student_ids),
-                models.MstSeat.right_student.in_(req.student_ids)
-            )
-        ).all()
-        for s in seats:
-            if s.room_id not in assigned_room_ids:
-                raise HTTPException(status_code=403, detail="Contains students seated in rooms not assigned to this invigilator")
+    if req.student_ids:
+        for sid in req.student_ids:
+            verify_invigilator_room_assignment(db, user, mst_exam_id=req.mst_exam_id, student_id=sid)
+    else:
+        verify_invigilator_room_assignment(db, user, mst_exam_id=req.mst_exam_id)
 
     # Item 6 Eligibility Gate: HTTP 409 if no eligibility records exist for this exam
     elig_count = db.query(models.MstEligibility).filter_by(mst_exam_id=req.mst_exam_id).count()
@@ -1680,14 +1895,14 @@ def mark_attendance_bulk(
                 mst_exam_id=req.mst_exam_id,
                 student_id=sid,
                 status=req.status,
-                marked_by=user.id,
+                marked_by=user.faculty_id,
                 marked_at=now,
             )
             db.add(att)
             db.flush()  # populate att.id
         else:
             att.status = req.status
-            att.marked_by = user.id
+            att.marked_by = user.faculty_id
             att.marked_at = now
 
         # One audit entry per student
@@ -1722,7 +1937,7 @@ def mark_attendance_bulk(
 @app.post("/mst/attendance/submit", response_model=schemas.AttendanceSubmitOut)
 def submit_attendance(
     req: schemas.AttendanceSubmitIn,
-    user: models.User = Depends(auth.require_role("invigilator", "coordinator", "hod")),
+    user: models.User = Depends(require_permission("attendance.mark")),
     db: Session = Depends(get_db)
 ):
     """
@@ -1733,6 +1948,12 @@ def submit_attendance(
     exam = db.query(models.MstExam).filter_by(id=req.mst_exam_id).first()
     if not exam:
         raise HTTPException(status_code=404, detail="Exam not found")
+
+    if req.records:
+        for sid_raw in req.records.keys():
+            verify_invigilator_room_assignment(db, user, mst_exam_id=req.mst_exam_id, student_id=int(sid_raw))
+    else:
+        verify_invigilator_room_assignment(db, user, mst_exam_id=req.mst_exam_id)
 
     now = _dt.datetime.utcnow()
     if req.records:
@@ -1747,13 +1968,13 @@ def submit_attendance(
                         mst_exam_id=req.mst_exam_id,
                         student_id=sid,
                         status=status,
-                        marked_by=user.id,
+                        marked_by=user.faculty_id,
                         marked_at=now,
                     )
                     db.add(att)
                 else:
                     att.status = status
-                    att.marked_by = user.id
+                    att.marked_by = user.faculty_id
                     att.marked_at = now
         db.commit()
 
@@ -1802,7 +2023,7 @@ def submit_attendance(
 @app.get("/mst/attendance/{mst_exam_id}")
 def get_attendance(
     mst_exam_id: int,
-    user: models.User = Depends(auth.get_current_user),
+    user: models.User = Depends(require_permission("attendance.read")),
     db: Session = Depends(get_db)
 ):
     rows = db.query(models.MstAttempt).filter_by(mst_exam_id=mst_exam_id).all()
@@ -1838,7 +2059,7 @@ def list_follow_up(
     final_status: str = None,
     overridden: bool = None,
     search: str = None,
-    user: models.User = Depends(auth.get_current_user),
+    user: models.User = Depends(require_permission("vt.read")),
     db: Session = Depends(get_db),
 ):
     q = (
@@ -1867,7 +2088,7 @@ def list_follow_up(
 @app.get("/follow-up/stats")
 def follow_up_stats(
     class_id: int = None,
-    user: models.User = Depends(auth.get_current_user),
+    user: models.User = Depends(require_permission("vt.read")),
     db: Session = Depends(get_db)
 ):
     from sqlalchemy import func
@@ -1913,11 +2134,12 @@ class FollowUpRecalcIn(BaseModel):
 @app.post("/follow-up/recalculate")
 def recalculate_follow_ups(
     req: FollowUpRecalcIn,
-    user: models.User = Depends(auth.require_role("hod", "coordinator")),
+    user: models.User = Depends(require_permission("vt.override")),
     db: Session = Depends(get_db)
 ):
     result = crud.recalculate_all_follow_ups(db, class_id=req.class_id)
-    _ensure_ai_views()  # keep the AI view in sync
+    if not is_production_env():
+        _ensure_ai_views()  # keep the AI view in sync
     return result
 
 
@@ -1930,7 +2152,7 @@ class FollowUpOverrideIn(BaseModel):
 def override_follow_up(
     follow_up_id: int,
     req: FollowUpOverrideIn,
-    user: models.User = Depends(auth.require_role("hod", "coordinator")),
+    user: models.User = Depends(require_permission("vt.override")),
     db: Session = Depends(get_db)
 ):
     try:
@@ -1952,7 +2174,7 @@ class FollowUpRestoreIn(BaseModel):
 def restore_follow_up(
     follow_up_id: int,
     req: FollowUpRestoreIn,
-    user: models.User = Depends(auth.require_role("hod", "coordinator")),
+    user: models.User = Depends(require_permission("vt.override")),
     db: Session = Depends(get_db)
 ):
     try:
@@ -1981,7 +2203,7 @@ def _compulsory_follow_up_rows(db: Session, class_id: int = None):
 @app.get("/follow-up/export")
 def export_follow_up_excel(
     class_id: int = None,
-    user: models.User = Depends(auth.require_role("hod", "coordinator")),
+    user: models.User = Depends(require_permission("reports.export")),
     db: Session = Depends(get_db)
 ):
     rows = _compulsory_follow_up_rows(db, class_id)
@@ -2013,7 +2235,7 @@ def export_follow_up_excel(
 @app.get("/follow-up/export-pdf")
 def export_follow_up_pdf(
     class_id: int = None,
-    user: models.User = Depends(auth.require_role("hod", "coordinator")),
+    user: models.User = Depends(require_permission("reports.export")),
     db: Session = Depends(get_db)
 ):
     rows = _compulsory_follow_up_rows(db, class_id)
@@ -2028,7 +2250,7 @@ def export_follow_up_pdf(
 @app.get("/mst/duties/{mst_exam_id}", response_model=list[schemas.DutyOut])
 def list_duties(
     mst_exam_id: int,
-    user: models.User = Depends(auth.get_current_user),
+    user: models.User = Depends(require_permission("duty.read")),
     db: Session = Depends(get_db)
 ):
     duties = db.query(models.InvigilationDuty).filter_by(mst_exam_id=mst_exam_id).all()
@@ -2047,7 +2269,7 @@ def list_duties(
 @app.post("/mst/duties/assign")
 def assign_duty(
     req: schemas.DutyAssignIn,
-    user: models.User = Depends(auth.require_role("hod", "coordinator")),
+    user: models.User = Depends(require_permission("duty.assign")),
     db: Session = Depends(get_db)
 ):
     d = db.query(models.InvigilationDuty).filter_by(
@@ -2077,7 +2299,7 @@ def assign_duty(
 @app.post("/mst/duties/unassign/{duty_id}")
 def unassign_duty(
     duty_id: int,
-    user: models.User = Depends(auth.require_role("hod", "coordinator")),
+    user: models.User = Depends(require_permission("duty.assign")),
     db: Session = Depends(get_db)
 ):
     d = db.query(models.InvigilationDuty).filter_by(id=duty_id).first()
@@ -2105,7 +2327,7 @@ class AutoScheduleIn(BaseModel):
 @app.post("/mst/duties/auto-schedule")
 def auto_schedule_duties(
     req: AutoScheduleIn,
-    user: models.User = Depends(auth.require_role("hod", "coordinator")),
+    user: models.User = Depends(require_permission("duty.generate")),
     db: Session = Depends(get_db)
 ):
     """Propose invigilation duties. Nothing is saved — review first, then apply."""
@@ -2121,7 +2343,7 @@ class ApplyProposalIn(BaseModel):
 @app.post("/mst/duties/auto-schedule/apply")
 def apply_scheduled_duties(
     req: ApplyProposalIn,
-    user: models.User = Depends(auth.require_role("hod", "coordinator")),
+    user: models.User = Depends(require_permission("duty.generate")),
     db: Session = Depends(get_db)
 ):
     """Save a reviewed proposal. Every assignment is audit-logged."""
@@ -2134,7 +2356,7 @@ def apply_scheduled_duties(
 @app.get("/mst/faculty-status", response_model=list[schemas.FacultyExamStatusOut])
 def faculty_status_for_exam(
     mst_exam_id: int,
-    user: models.User = Depends(auth.get_current_user),
+    user: models.User = Depends(require_permission("duty.read")),
     db: Session = Depends(get_db)
 ):
     """
@@ -2191,7 +2413,7 @@ def faculty_status_for_exam(
 
 @app.get("/mst/faculty-grid")
 def faculty_exam_grid(
-    user: models.User = Depends(auth.get_current_user),
+    user: models.User = Depends(require_permission("duty.read")),
     db: Session = Depends(get_db)
 ):
     """
@@ -2267,7 +2489,7 @@ def faculty_exam_grid(
 @app.get("/mst/attendance/rollcall/{mst_exam_id}")
 def get_rollcall(
     mst_exam_id: int,
-    user: models.User = Depends(auth.get_current_user),
+    user: models.User = Depends(require_permission("attendance.mark")),
     db: Session = Depends(get_db)
 ):
     """
@@ -2336,40 +2558,60 @@ def get_rollcall(
 _ollama_cache = {"last_check": 0.0, "status": False}
 
 @app.get("/ai/health")
-async def ai_health(user: models.User = Depends(auth.get_current_user)):
+async def ai_health():
     """Returns which AI providers are configured so the UI can show a status."""
-    import os, time
+    import time
+    is_prod = is_production_env()
     providers = []
     if os.environ.get("GROQ_API_KEY"):
         providers.append({"name": "groq", "configured": True, "label": "Groq Cloud LLM"})
     else:
-        providers.append({"name": "groq", "configured": False, "hint": "Set GROQ_API_KEY in backend/.env for cloud LLM"})
+        providers.append({
+            "name": "groq",
+            "configured": False,
+            "hint": "Set GROQ_API_KEY in server environment variables" if is_prod else "Set GROQ_API_KEY in backend/.env",
+        })
     if os.environ.get("GEMINI_API_KEY"):
         providers.append({"name": "gemini", "configured": True, "label": "Gemini Cloud LLM"})
     else:
-        providers.append({"name": "gemini", "configured": False, "hint": "Set GEMINI_API_KEY in backend/.env for cloud LLM"})
+        providers.append({
+            "name": "gemini",
+            "configured": False,
+            "hint": "Set GEMINI_API_KEY in server environment variables" if is_prod else "Set GEMINI_API_KEY in backend/.env",
+        })
 
-    now = time.time()
-    ollama_ok = _ollama_cache["status"]
-    if now - _ollama_cache["last_check"] > 60.0:
-        import httpx
-        try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(0.2, connect=0.1)) as c:
-                r = await c.get("http://127.0.0.1:11434/api/tags")
-                ollama_ok = r.status_code == 200
-        except Exception:
-            ollama_ok = False
-        _ollama_cache["last_check"] = now
-        _ollama_cache["status"] = ollama_ok
+    if not is_prod:
+        now = time.time()
+        ollama_ok = _ollama_cache["status"]
+        if now - _ollama_cache["last_check"] > 60.0:
+            import httpx
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(0.2, connect=0.1)) as c:
+                    r = await c.get("http://127.0.0.1:11434/api/tags")
+                    ollama_ok = r.status_code == 200
+            except Exception:
+                ollama_ok = False
+            _ollama_cache["last_check"] = now
+            _ollama_cache["status"] = ollama_ok
 
-    providers.append({"name": "ollama", "configured": ollama_ok, "label": "Local Ollama LLM"})
-    providers.append({"name": "local_engine", "configured": True, "label": "Local SQL Query Engine"})
-    active_name = "local_engine"
-    for p in providers:
-        if p.get("configured") and p["name"] in ("groq", "gemini", "ollama"):
-            active_name = p["name"]
-            break
-    return {"ready": True, "active": active_name, "providers": providers}
+        providers.append({"name": "ollama", "configured": ollama_ok, "label": "Local Ollama LLM"})
+        providers.append({"name": "local_engine", "configured": True, "label": "Local SQL Query Engine"})
+
+    active_provider = next(
+        (p["name"] for p in providers if p.get("configured") and p["name"] != "local_engine"),
+        None,
+    )
+    if active_provider is None and not is_prod:
+        active_provider = "local_engine"
+
+    any_ok = active_provider is not None
+    return {
+        "ready": any_ok,
+        "status": "ok" if any_ok else "unconfigured",
+        "active_provider": active_provider,
+        "active": active_provider,
+        "providers": providers,
+    }
 
 
 # ── Timetable Endpoints ───────────────────────────────────────────────────────
@@ -2379,7 +2621,7 @@ async def ai_health(user: models.User = Depends(auth.get_current_user)):
 def get_class_timetable_endpoint(
     class_id: int,
     semester: Optional[str] = None,
-    user: models.User = Depends(auth.get_current_user),
+    user: models.User = Depends(require_permission("exam.read")),
     db: Session = Depends(get_db),
 ):
     return crud.get_timetable_for_class(db, class_id=class_id, semester=semester)
@@ -2390,7 +2632,7 @@ def save_timetable_for_class(
     class_id: int,
     semester: str,
     payload: Union[schemas.TimetableSaveRequest, List[schemas.TimetableEntryCreate]],
-    user: models.User = Depends(auth.require_role("hod", "coordinator", "faculty")),
+    user: models.User = Depends(require_permission("exam.update")),
     db: Session = Depends(get_db),
 ):
     cls = db.query(models.Class).filter_by(id=class_id).first()
@@ -2407,14 +2649,11 @@ def save_timetable_for_class(
         entries_data = payload
 
     # If role is faculty, ensure faculty only saves their own timetable entries
-    if user.role == "faculty":
-        fac = db.query(models.Faculty).filter(
-            or_(models.Faculty.email == user.email, models.Faculty.name == user.name)
-        ).first()
+    if user.role == FACULTY:
         for e in entries_data:
             ed = e.dict() if hasattr(e, "dict") else dict(e)
             fid = ed.get("faculty_id")
-            if fid and fac and fid != fac.id:
+            if fid and (user.faculty_id is None or fid != user.faculty_id):
                 raise HTTPException(status_code=403, detail="Faculty can only save their own timetable entries")
 
     try:
@@ -2467,7 +2706,7 @@ async def upload_timetable_image(
     semester: str = Form("III"),
     session: str = Form("Jul-Dec 2026"),
     year: Optional[int] = Form(None),
-    user: models.User = Depends(auth.require_role("hod", "coordinator", "faculty")),
+    user: models.User = Depends(require_permission("exam.update")),
     db: Session = Depends(get_db)
 ):
     """
@@ -2484,12 +2723,25 @@ async def upload_timetable_image(
     if len(content) == 0:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
-    # Save image copy to uploads/timetables
-    upload_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads", "timetables")
-    os.makedirs(upload_dir, exist_ok=True)
-    save_path = os.path.join(upload_dir, file.filename)
-    with open(save_path, "wb") as f_out:
-        f_out.write(content)
+    # Save image copy (use /tmp on Vercel/read-only serverless filesystems)
+    import tempfile
+    safe_name = os.path.basename(file.filename or "timetable.jpg")
+    base_upload_root = (
+        os.path.join(tempfile.gettempdir(), "eduduty", "uploads", "timetables")
+        if os.getenv("VERCEL")
+        else os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads", "timetables")
+    )
+    try:
+        os.makedirs(base_upload_root, exist_ok=True)
+        save_path = os.path.join(base_upload_root, safe_name)
+        with open(save_path, "wb") as f_out:
+            f_out.write(content)
+    except OSError:
+        fallback_dir = os.path.join(tempfile.gettempdir(), "eduduty", "uploads", "timetables")
+        os.makedirs(fallback_dir, exist_ok=True)
+        save_path = os.path.join(fallback_dir, safe_name)
+        with open(save_path, "wb") as f_out:
+            f_out.write(content)
 
     # 1. Resolve target class
     cls = None
@@ -2655,7 +2907,7 @@ class MstExamUpdate(BaseModel):
 def update_mst_exam(
     exam_id: int,
     req: MstExamUpdate,
-    user: models.User = Depends(auth.require_role("hod", "coordinator")),
+    user: models.User = Depends(require_permission("exam.create")),
     db: Session = Depends(get_db)
 ):
     exam = db.query(models.MstExam).filter_by(id=exam_id).first()
@@ -2684,7 +2936,7 @@ def update_mst_exam(
 
 @app.post("/data/reset")
 def reset_system_data(
-    user: models.User = Depends(auth.get_current_user),
+    user: models.User = Depends(require_permission("system.manage")),
     db: Session = Depends(get_db)
 ):
     """
@@ -2698,4 +2950,3 @@ def reset_system_data(
         return res
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Reset failed: {exc}")
-

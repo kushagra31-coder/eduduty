@@ -16,6 +16,8 @@ import {
   AlertCircle, CalendarDays, Plus, X, Save, Table2, UploadCloud,
   ImageIcon, Edit2, Calendar,
 } from "lucide-react"
+import { apiFetch as rawApiFetch, apiFetchJson as apiFetch, getApiErrorMessage } from "@/lib/api"
+import { useAuth } from "@/lib/auth/context"
 
 const DAYS = ["MON", "TUE", "WED", "THUR", "FRI"] as const
 const PERIODS = [
@@ -28,8 +30,6 @@ const PERIODS = [
   { label: "3:30-4:15",   start: "15:30", end: "16:15" },
   { label: "4:15-5:00",   start: "16:15", end: "17:00" },
 ]
-
-const API = "/api"
 
 type ClassMeta = { id: number; name: string; year: number; branch: string }
 type FacultyMeta = { id: number; name: string; abbreviation: string | null }
@@ -60,15 +60,6 @@ const STATUS_CONFIG: Record<CellStatus, { label: string; bg: string; text: strin
 function formatDate(d: string | null) {
   if (!d) return "No date"
   return new Date(d + "T00:00:00").toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short" })
-}
-
-async function apiFetch(path: string, init?: RequestInit) {
-  const res = await fetch(`${API}${path}`, init)
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({})) as { detail?: string }
-    throw new Error(err.detail ?? `HTTP ${res.status}`)
-  }
-  return res.json()
 }
 
 // Upload Timetable Image Modal
@@ -117,14 +108,13 @@ function UploadTimetableModal({
       fd.append("semester", semester)
       fd.append("session", session)
 
-      const res = await fetch("/api/timetable/upload-image", {
+      const res = await rawApiFetch("/timetable/upload-image", {
         method: "POST",
         body: fd,
       })
 
       if (!res.ok) {
-        const err = await res.json().catch(() => ({}))
-        throw new Error(err.detail ?? "Upload failed")
+        throw new Error(await getApiErrorMessage(res, "Upload failed"))
       }
 
       const data = await res.json()
@@ -266,17 +256,15 @@ function EditExamModal({
     if (!exam) return
     setSaving(true)
     try {
-      const res = await fetch(`/api/mst/exams/${exam.exam_id}`, {
+      const res = await rawApiFetch(`/mst/exams/${exam.exam_id}`, {
         method: "PATCH",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           exam_date: date || null,
           time_slot: slot || null,
         }),
       })
       if (!res.ok) {
-        const err = await res.json().catch(() => ({}))
-        throw new Error(err.detail ?? "Failed to update exam slot")
+        throw new Error(await getApiErrorMessage(res, "Failed to update exam slot"))
       }
       toast({ title: "Exam Slot Updated", description: `${exam.label} scheduled for ${date || 'No date'} (${slot}). Faculty availability grid refreshed.` })
       onOpenChange(false)
@@ -329,6 +317,7 @@ function TimetableInputTab({
   onOpenUpload: () => void
 }) {
   const { toast } = useToast()
+  const { session: authSession, loading: authLoading } = useAuth()
   const [classes, setClasses] = useState<ClassMeta[]>([])
   const [faculty, setFaculty] = useState<FacultyMeta[]>([])
   const [classId, setClassId] = useState<number | null>(null)
@@ -342,16 +331,27 @@ function TimetableInputTab({
   const [saving, setSaving] = useState(false)
 
   useEffect(() => {
-    apiFetch("/classes").then(setClasses).catch(() => {})
-    apiFetch("/faculty").then(setFaculty).catch(() => {})
-  }, [refreshKey])
+    if (authLoading || !authSession) return
+    apiFetch<ClassMeta[]>("/classes").then(setClasses).catch(() => {})
+    apiFetch<FacultyMeta[]>("/faculty").then(setFaculty).catch(() => {})
+  }, [authLoading, authSession, refreshKey])
 
   useEffect(() => {
-    if (!classId) { setGrid({}); return }
+    if (authLoading || !authSession || !classId) { setGrid({}); return }
     setLoading(true)
-    apiFetch(`/timetable/class/${classId}?semester=${encodeURIComponent(semester)}`)
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      .then((entries: any[]) => {
+    type TimetableApiEntry = {
+      id?: number
+      day_of_week: string
+      period_start: string
+      faculty_id: number
+      faculty_name?: string
+      subject_code?: string
+      subject_name?: string
+      room?: string
+      batch?: string
+    }
+    apiFetch<TimetableApiEntry[]>(`/timetable/class/${classId}?semester=${encodeURIComponent(semester)}`)
+      .then((entries) => {
         const rebuilt: Record<CellKey, TimetableEntry[]> = {}
         for (const e of entries) {
           const idx = PERIODS.findIndex(p => p.start === e.period_start)
@@ -375,7 +375,7 @@ function TimetableInputTab({
       .catch(() => setGrid({}))
       .finally(() => setLoading(false))
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [classId, semester, refreshKey])
+  }, [authLoading, authSession, classId, semester, refreshKey])
 
   function openCell(day: string, periodIdx: number) {
     if (!PERIODS[periodIdx].start) return
@@ -696,12 +696,13 @@ function FreeBusyGridTab({ refreshKey }: { refreshKey: number }) {
   const [filterStatus, setFilter] = useState<CellStatus | "all">("all")
   const [editingExam, setEditingExam] = useState<ExamRow | null>(null)
 
+  const { session, loading: authLoading } = useAuth()
+
   async function load() {
+    if (authLoading || !session) return
     setLoading(true); setError(null)
     try {
-      const res = await fetch(`${API}/mst/faculty-grid`)
-      if (!res.ok) throw new Error(`Server returned ${res.status}`)
-      setGrid(await res.json())
+      setGrid(await apiFetch<GridData>("/mst/faculty-grid"))
     } catch (e) {
       setError((e as Error).message)
     } finally {
@@ -709,7 +710,11 @@ function FreeBusyGridTab({ refreshKey }: { refreshKey: number }) {
     }
   }
 
-  useEffect(() => { load() }, [refreshKey])
+  useEffect(() => {
+    if (authLoading || !session) return
+    load()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authLoading, session, refreshKey])
 
   const highlightIds = useMemo(() => {
     if (!grid || filterStatus === "all") return new Set<number>()
@@ -906,13 +911,15 @@ function FreeBusyGridTab({ refreshKey }: { refreshKey: number }) {
 }
 
 export default function TimetablePage() {
+  const { session, loading: authLoading } = useAuth()
   const [uploadOpen, setUploadOpen] = useState(false)
   const [classes, setClasses] = useState<ClassMeta[]>([])
   const [refreshKey, setRefreshKey] = useState(0)
 
   useEffect(() => {
-    apiFetch("/classes").then(setClasses).catch(() => {})
-  }, [])
+    if (authLoading || !session) return
+    apiFetch<ClassMeta[]>("/classes").then(setClasses).catch(() => {})
+  }, [authLoading, session])
 
   return (
     <div className="space-y-6">

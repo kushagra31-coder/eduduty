@@ -76,6 +76,12 @@ def seed_demo_data(db_url: str = None) -> Dict[str, Dict[str, int]]:
     Execute idempotent demo seeding against the specified database URL.
     Returns statistics dictionary with 'created', 'existing', and 'skipped' counts.
     """
+    app_env = os.getenv("APP_ENV", os.getenv("ENVIRONMENT", "development")).strip().lower()
+    if app_env in ("production", "prod"):
+        raise RuntimeError(
+            "REFUSING TO SEED DEMO DATA: Demo seeding is strictly forbidden when APP_ENV/ENVIRONMENT is production."
+        )
+
     if not db_url:
         db_url = os.getenv("DEMO_DATABASE_URL") or os.getenv("DATABASE_URL") or "sqlite:///./eduduty_demo.db"
 
