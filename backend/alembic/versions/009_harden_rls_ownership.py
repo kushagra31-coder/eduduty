@@ -149,11 +149,15 @@ def upgrade() -> None:
             $$;
         """)
 
-        # 5. Transfer function ownership to dedicated eduduty_rls_owner role
+        # 5. Transfer function ownership to dedicated eduduty_rls_owner role (grant/revoke CREATE for non-superuser Postgres)
+        op.execute("GRANT CREATE ON SCHEMA auth_internal TO eduduty_rls_owner;")
+        op.execute("GRANT CREATE ON SCHEMA public TO eduduty_rls_owner;")
         op.execute("ALTER FUNCTION auth_internal.verify_identity_context() OWNER TO eduduty_rls_owner;")
         op.execute("ALTER FUNCTION can_current_user_access_class(int) OWNER TO eduduty_rls_owner;")
         op.execute("ALTER FUNCTION can_current_user_access_student(int) OWNER TO eduduty_rls_owner;")
         op.execute("ALTER FUNCTION can_current_user_access_duty_roster() OWNER TO eduduty_rls_owner;")
+        op.execute("REVOKE CREATE ON SCHEMA auth_internal FROM eduduty_rls_owner;")
+        op.execute("REVOKE CREATE ON SCHEMA public FROM eduduty_rls_owner;")
 
         # 6. Set tight execution grants
         op.execute("REVOKE ALL ON FUNCTION auth_internal.verify_identity_context() FROM PUBLIC, ai_reader;")

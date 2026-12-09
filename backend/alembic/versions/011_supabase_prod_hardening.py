@@ -149,7 +149,9 @@ def upgrade() -> None:
         $$;
     """)
 
+    op.execute("GRANT CREATE ON SCHEMA auth_internal TO eduduty_rls_owner;")
     op.execute("ALTER FUNCTION auth_internal.verify_identity_context() OWNER TO eduduty_rls_owner;")
+    op.execute("REVOKE CREATE ON SCHEMA auth_internal FROM eduduty_rls_owner;")
     op.execute("REVOKE EXECUTE ON FUNCTION auth_internal.verify_identity_context() FROM PUBLIC, ai_reader;")
     op.execute("GRANT EXECUTE ON FUNCTION auth_internal.verify_identity_context() TO eduduty_rls_owner, postgres;")
 
@@ -314,6 +316,8 @@ def downgrade() -> None:
         END;
         $$;
     """)
+    op.execute("GRANT CREATE ON SCHEMA auth_internal TO eduduty_rls_owner;")
     op.execute("ALTER FUNCTION auth_internal.verify_identity_context() OWNER TO eduduty_rls_owner;")
+    op.execute("REVOKE CREATE ON SCHEMA auth_internal FROM eduduty_rls_owner;")
     op.execute("REVOKE EXECUTE ON FUNCTION auth_internal.verify_identity_context() FROM PUBLIC, ai_reader;")
     op.execute("GRANT EXECUTE ON FUNCTION auth_internal.verify_identity_context() TO eduduty_rls_owner, postgres;")
